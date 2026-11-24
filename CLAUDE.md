@@ -94,6 +94,25 @@ API request ──────┘     (message has a JobType + payload)
 - Mock GCP through the `gcp/` wrappers, or use the Firestore and Pub/Sub emulators. Tests never hit real GCP resources.
 - Every async job handler needs a test that covers a duplicate (redelivered) message.
 
+## Commit messages
+
+Format: `{prefix} {change_name}:{change description}`, for example `feat: company-discovery:add ICP-based company search job`.
+
+| Prefix      | Meaning                                          |
+|-------------|--------------------------------------------------|
+| `feat:`     | Add a new feature                                |
+| `fix:`      | Fix a bug                                        |
+| `hotfix:`   | Urgent production or critical issue fix          |
+| `refactor:` | Improve code structure without changing behavior |
+| `docs:`     | Documentation changes                            |
+| `test:`     | Add or update tests                              |
+
+The shared `.githooks/commit-msg` hook enforces this format. Run this once after cloning to enable it:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Working agreements
 
 - The project is in its **scaffolding phase**. Only the directory structure exists so far, and the `.gitkeep` files only hold empty folders in place.
