@@ -1,12 +1,42 @@
+"""
+Firestore client wrapper usable in synchronous or asynchronous mode.
+
+    sync_db = FirestoreClient()                 # methods return results
+    async_db = FirestoreClient(is_async=True)   # methods return awaitables
+
+    doc = sync_db.get_document("my_collection", "my_id")
+    doc = await async_db.get_document("my_collection", "my_id")
+
+How one implementation serves both modes
+----------------------------------------
+Each public method's logic is written once, as a generator that `yield`s
+every Firestore call it makes:
+
+    doc = yield doc_ref.get()
+
+In sync mode, `doc_ref.get()` has already run and returned a snapshot, so the
+runner just hands that value back. In async mode, it returned a coroutine,
+which the runner awaits before handing back the snapshot. Streams (which are
+iterators in sync mode and async iterators in async mode) are yielded wrapped
+in `_Drain`, and the runner collects them into a list either way. Errors from
+an awaited call are thrown back into the generator at the `yield`, so
+`try`/`except` around a `yield` behaves the same in both modes.
+"""
+
 import functools
 import inspect
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator
+from typing import Any
 
 from google.api_core import exceptions
 from google.cloud import firestore
+from google.cloud.firestore import FieldFilter
 
 logger = logging.getLogger(__name__)
+
+# A method's return value: the result itself in sync mode, an awaitable of it in async mode.
+type Result[T] = T | Awaitable[T]
 
 # Operators Firestore's `Query.where` accepts.
 _ALLOWED_OPERATORS = frozenset(
@@ -16,50 +46,112 @@ _ALLOWED_OPERATORS = frozenset(
 # Firestore's hard limit on the number of writes in a single batch commit.
 _BATCH_WRITE_LIMIT = 500
 
+# Subcollection path, formatted with a method's bound arguments.
 _SUB_PATH = "'{parent_collection}/{parent_id}/{sub_collection}'"
 
 
-def _chunked(items: list, size: int) -> Iterator[list]:
-    """Yield successive `size`-sized slices of `items`."""
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
+# ----------------------------------------------------------------------
+# Sync/async runner
+# ----------------------------------------------------------------------
+
+class _Drain:
+    """Yielded by an operation to have the runner collect a query stream
+    (sync iterator or async iterator) into a list."""
+
+    __slots__ = ("stream",)
+
+    def __init__(self, stream: Any):
+        self.stream = stream
 
 
-def _log_firestore_errors[**P, R](
-    action: str,
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
+type _Steps[T] = Generator[Any, Any, T]
+
+
+def _run_sync[T](steps: _Steps[T]) -> T:
+    """Drive an operation whose Firestore calls have already executed."""
+    try:
+        step = steps.send(None)
+        while True:
+            try:
+                result = list(step.stream) if isinstance(step, _Drain) else step
+            except Exception as e:
+                step = steps.throw(e)
+                continue
+            step = steps.send(result)
+    except StopIteration as done:
+        return done.value
+
+
+async def _run_async[T](steps: _Steps[T]) -> T:
+    """Drive an operation whose Firestore calls return coroutines / async streams."""
+    try:
+        step = steps.send(None)
+        while True:
+            try:
+                if isinstance(step, _Drain):
+                    result = [item async for item in step.stream]
+                else:
+                    result = await step
+            except Exception as e:
+                step = steps.throw(e)
+                continue
+            step = steps.send(result)
+    except StopIteration as done:
+        return done.value
+
+
+def _operation(action: str) -> Callable[[Callable[..., _Steps[Any]]], Callable[..., Any]]:
     """
-    Log Firestore API errors raised by the decorated method, then re-raise them.
+    Turn an operation generator into a public method that runs it in the
+    client's mode, and logs Firestore API errors before re-raising them.
 
     `action` describes the operation and is formatted with the method's bound
     arguments, e.g. "creating document in collection '{collection_name}'".
     `ValueError`s (input validation) are re-raised without being logged.
     """
 
-    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+    def decorator(func: Callable[..., _Steps[Any]]) -> Callable[..., Any]:
         signature = inspect.signature(func)
 
+        def log(error: Exception, args: tuple, kwargs: dict) -> None:
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            description = action.format(**bound.arguments)
+
+            if isinstance(error, exceptions.PermissionDenied):
+                message = "Permission denied %s. Check Firestore IAM permissions: %s"
+            elif isinstance(error, exceptions.Unauthenticated):
+                message = "Authentication failed %s: %s"
+            elif isinstance(error, exceptions.DeadlineExceeded):
+                message = "Timeout %s: %s"
+            else:
+                message = "Unexpected error %s: %s"
+
+            logger.error(message, description, error, exc_info=True)
+
         @functools.wraps(func)
-        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        def wrapper(self: "FirestoreClient", *args: Any, **kwargs: Any) -> Any:
+            steps = func(self, *args, **kwargs)
+
+            if self.is_async:
+
+                async def run() -> Any:
+                    try:
+                        return await _run_async(steps)
+                    except ValueError:
+                        raise
+                    except Exception as e:
+                        log(e, (self, *args), kwargs)
+                        raise
+
+                return run()
+
             try:
-                return func(*args, **kwargs)
+                return _run_sync(steps)
             except ValueError:
                 raise
             except Exception as e:
-                bound = signature.bind(*args, **kwargs)
-                bound.apply_defaults()
-                description = action.format(**bound.arguments)
-
-                if isinstance(e, exceptions.PermissionDenied):
-                    message = "Permission denied %s. Check Firestore IAM permissions: %s"
-                elif isinstance(e, exceptions.Unauthenticated):
-                    message = "Authentication failed %s: %s"
-                elif isinstance(e, exceptions.DeadlineExceeded):
-                    message = "Timeout %s: %s"
-                else:
-                    message = "Unexpected error %s: %s"
-
-                logger.error(message, description, e, exc_info=True)
+                log(e, (self, *args), kwargs)
                 raise
 
         return wrapper
@@ -67,15 +159,135 @@ def _log_firestore_errors[**P, R](
     return decorator
 
 
+# ----------------------------------------------------------------------
+# Validation and query helpers
+# ----------------------------------------------------------------------
+
+def _chunked(items: list, size: int) -> Iterator[list]:
+    """Yield successive `size`-sized slices of `items`."""
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _require_str(name: str, value: object) -> None:
+    """Raise ValueError unless `value` is a non-empty string."""
+    if not value or not isinstance(value, str):
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _require_data(data: object) -> None:
+    """Raise ValueError unless `data` is a non-empty dict."""
+    if not isinstance(data, dict):
+        raise ValueError("data must be a dictionary")
+    if not data:
+        raise ValueError("data dictionary cannot be empty")
+
+
+def _require_params(params: object) -> None:
+    """Raise ValueError unless `params` is a non-empty dict."""
+    if not isinstance(params, dict):
+        raise ValueError("params must be a dictionary")
+    if not params:
+        raise ValueError("params dictionary cannot be empty")
+
+
+def _require_optional_params(params: object) -> None:
+    """Raise ValueError unless `params` is a dict or None."""
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("params must be a dictionary or None")
+
+
+def _require_scoping_params(params: object) -> None:
+    """
+    Raise ValueError unless `params` is a non-empty dict with no `None`/`""`
+    values. Guards bulk deletes against wiping a whole collection unfiltered,
+    or on an accidentally blank filter value.
+    """
+    if (
+        not isinstance(params, dict)
+        or not params
+        or any(value is None or value == "" for value in params.values())
+    ):
+        raise ValueError(
+            "params must be a non-empty dict of non-blank values — refuses "
+            "to delete an entire collection unfiltered"
+        )
+
+
+def _validate_operator_params(params: dict | None) -> None:
+    """
+    Check every list/tuple value in `params` is a sequence of
+    `(operator, value)` pairs using an allowed operator. Run this before
+    building a query, so a malformed param never produces a partial query.
+    """
+    for field, value in (params or {}).items():
+        if not isinstance(value, (list, tuple)):
+            continue
+        for pair in value:
+            if (
+                not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or pair[0] not in _ALLOWED_OPERATORS
+            ):
+                raise ValueError(f"params[{field}] must be a list of (operator, value) pairs")
+
+
+def _apply_equality_filters(query: Any, params: dict | None) -> Any:
+    """Add a `field == value` filter to `query` for every item in `params`."""
+    for field, value in (params or {}).items():
+        query = query.where(filter=FieldFilter(field, "==", value))
+    return query
+
+
+def _apply_operator_filters(query: Any, params: dict | None) -> Any:
+    """
+    Add filters to `query` from `params`: a plain value means equality, a
+    list/tuple of `(operator, value)` pairs adds one filter per pair. Call
+    `_validate_operator_params` first.
+    """
+    for field, value in (params or {}).items():
+        if isinstance(value, (list, tuple)):
+            for operator, operand in value:
+                query = query.where(filter=FieldFilter(field, operator, operand))
+        else:
+            query = query.where(filter=FieldFilter(field, "==", value))
+    return query
+
+
+def _with_id(snapshot: Any) -> dict:
+    """Return a document snapshot's data with its document ID added under 'id'."""
+    data = snapshot.to_dict() or {}
+    data["id"] = snapshot.id
+    return data
+
+
+# ----------------------------------------------------------------------
+# Client
+# ----------------------------------------------------------------------
+
 class FirestoreClient:
     """
-    Thin wrapper around `google.cloud.firestore.Client`.
+    Thin wrapper around the Firestore SDK, in synchronous or asynchronous mode.
+
+    With `is_async=False` (the default) it wraps `google.cloud.firestore.Client`
+    and every method blocks until Firestore answers and returns the result:
+    use it from plain `def` code (scripts, sync endpoints, worker threads).
+
+    With `is_async=True` it wraps `google.cloud.firestore.AsyncClient` and
+    every method returns an awaitable: use it from `async def` code, where it
+    lets the event loop keep serving other work while Firestore answers.
+
+    Both modes run the exact same logic, so arguments, return values,
+    validation and errors are identical; only "returns X" becomes "returns an
+    awaitable of X". In async mode, invalid arguments raise `ValueError` when
+    the call is awaited.
 
     Routing all Firestore access through this class keeps the SDK behind one
-    interface that is easy to mock in tests. Collections are created implicitly when their first document is written
-    (standard Firestore behavior).
+    interface that is easy to mock in tests. Collections are created
+    implicitly when their first document is written (standard Firestore
+    behavior).
 
-    The underlying client is created lazily (only on first use) and can be
+    The underlying SDK client is created lazily (only on first use) and can be
     injected, so importing or instantiating this class never opens a GCP
     connection and tests can pass a fake client.
 
@@ -84,32 +296,46 @@ class FirestoreClient:
     any other `google.api_core` error). Invalid arguments raise `ValueError`.
     """
 
-    def __init__(self, client: firestore.Client | None = None):
+    def __init__(
+        self,
+        is_async: bool = False,
+        client: firestore.Client | firestore.AsyncClient | None = None,
+    ):
         """
         Args:
-            client: An already-constructed Firestore client (or a test double).
-                If omitted, a real `google.cloud.firestore.Client` is created
-                on first access via `self.client`, using Application Default
-                Credentials (default project and database).
+            is_async: False (default) for a blocking client, True for an
+                asynchronous one whose methods must be awaited.
+            client: An already-constructed SDK client matching `is_async`
+                (or a test double). If omitted, a `firestore.Client` or
+                `firestore.AsyncClient` is created on first access via
+                `self.client`, using Application Default Credentials
+                (default project and database).
         """
+        self._is_async = is_async
         self._client = client
 
     @property
-    def client(self) -> firestore.Client:
-        """Lazily create (and cache) the underlying Firestore client on first use."""
+    def is_async(self) -> bool:
+        """True if methods return awaitables, False if they return results directly."""
+        return self._is_async
+
+    @property
+    def client(self) -> firestore.Client | firestore.AsyncClient:
+        """The underlying SDK client (`AsyncClient` in async mode), created on first use."""
         if self._client is None:
-            logger.info("Initializing Firestore client (default ADC project/database)")
-            self._client = firestore.Client()
+            mode = "async" if self._is_async else "sync"
+            logger.info(f"Initializing {mode} Firestore client (default ADC project/database)")
+            self._client = firestore.AsyncClient() if self._is_async else firestore.Client()
         return self._client
 
     # ------------------------------------------------------------------
     # Top-level collections
     # ------------------------------------------------------------------
 
-    @_log_firestore_errors("creating document in collection '{collection_name}'")
+    @_operation("creating document in collection '{collection_name}'")
     def create_document(
         self, collection_name: str, data: dict, document_id: str | None = None
-    ) -> str:
+    ) -> Result[str]:
         """
         Create a new document in `collection_name`.
 
@@ -135,9 +361,9 @@ class FirestoreClient:
         if document_id:
             doc_ref = collection_ref.document(document_id)
             # `create()` raises AlreadyExists instead of overwriting.
-            doc_ref.create(data)
+            yield doc_ref.create(data)
         else:
-            _, doc_ref = collection_ref.add(data)
+            _, doc_ref = yield collection_ref.add(data)
 
         logger.info(
             f"Successfully created document with ID '{doc_ref.id}' "
@@ -145,8 +371,8 @@ class FirestoreClient:
         )
         return doc_ref.id
 
-    @_log_firestore_errors("searching collection '{collection_name}'")
-    def find_document(self, collection_name: str, params: dict) -> dict | None:
+    @_operation("searching collection '{collection_name}'")
+    def find_document(self, collection_name: str, params: dict) -> Result[dict | None]:
         """
         Find the first document in `collection_name` matching every field in
         `params` (AND logic, equality only).
@@ -162,36 +388,32 @@ class FirestoreClient:
             ValueError: If collection_name or params is invalid
         """
         _require_str("collection_name", collection_name)
-        if not isinstance(params, dict):
-            raise ValueError("params must be a dictionary")
-        if not params:
-            raise ValueError("params dictionary cannot be empty")
+        _require_params(params)
 
         logger.info(
             f"Searching for document in collection '{collection_name}' "
             f"on fields: {list(params)}"
         )
 
-        query = self.client.collection(collection_name)
-        for field, value in params.items():
-            query = query.where(field, "==", value)
+        query = _apply_equality_filters(self.client.collection(collection_name), params)
+        docs = yield _Drain(query.limit(1).stream())
 
-        for doc in query.limit(1).stream():
+        if not docs:
             logger.info(
-                f"Found matching document with ID '{doc.id}' in collection '{collection_name}'"
+                f"No matching document found in collection '{collection_name}' "
+                f"on fields: {list(params)}"
             )
-            return _with_id(doc)
+            return None
 
         logger.info(
-            f"No matching document found in collection '{collection_name}' "
-            f"on fields: {list(params)}"
+            f"Found matching document with ID '{docs[0].id}' in collection '{collection_name}'"
         )
-        return None
+        return _with_id(docs[0])
 
-    @_log_firestore_errors("listing collection '{collection_name}'")
+    @_operation("listing collection '{collection_name}'")
     def find_documents(
         self, collection_name: str, params: dict | None = None
-    ) -> list[dict]:
+    ) -> Result[list[dict]]:
         """
         Find every document in `collection_name` matching every field in
         `params` (AND logic, equality only). With no (or empty) `params`,
@@ -209,27 +431,22 @@ class FirestoreClient:
             ValueError: If collection_name or params is invalid
         """
         _require_str("collection_name", collection_name)
-        if params is not None and not isinstance(params, dict):
-            raise ValueError("params must be a dictionary or None")
+        _require_optional_params(params)
 
         logger.info(
             f"Listing documents in collection '{collection_name}' "
             f"on fields: {list(params or {})}"
         )
 
-        query = self.client.collection(collection_name)
-        for field, value in (params or {}).items():
-            query = query.where(field, "==", value)
-
-        results = [_with_id(doc) for doc in query.stream()]
+        query = _apply_equality_filters(self.client.collection(collection_name), params)
+        docs = yield _Drain(query.stream())
+        results = [_with_id(doc) for doc in docs]
 
         logger.info(f"Found {len(results)} document(s) in collection '{collection_name}'")
         return results
 
-    @_log_firestore_errors(
-        "retrieving document '{document_id}' from collection '{collection_name}'"
-    )
-    def get_document(self, collection_name: str, document_id: str) -> dict | None:
+    @_operation("retrieving document '{document_id}' from collection '{collection_name}'")
+    def get_document(self, collection_name: str, document_id: str) -> Result[dict | None]:
         """
         Retrieve a document by ID.
 
@@ -248,7 +465,7 @@ class FirestoreClient:
 
         logger.info(f"Retrieving document '{document_id}' from collection '{collection_name}'")
 
-        doc = self.client.collection(collection_name).document(document_id).get()
+        doc = yield self.client.collection(collection_name).document(document_id).get()
         if not doc.exists:
             logger.info(f"Document '{document_id}' not found in collection '{collection_name}'")
             return None
@@ -258,12 +475,10 @@ class FirestoreClient:
         )
         return _with_id(doc)
 
-    @_log_firestore_errors(
-        "batch-retrieving documents from collection '{collection_name}'"
-    )
+    @_operation("batch-retrieving documents from collection '{collection_name}'")
     def get_documents(
         self, collection_name: str, document_ids: list[str]
-    ) -> dict[str, dict]:
+    ) -> Result[dict[str, dict]]:
         """
         Retrieve several documents by ID in a single round trip (`get_all`).
 
@@ -295,12 +510,9 @@ class FirestoreClient:
 
         collection_ref = self.client.collection(collection_name)
         refs = [collection_ref.document(doc_id) for doc_id in ids]
+        snapshots = yield _Drain(self.client.get_all(refs))
 
-        results = {
-            snapshot.id: _with_id(snapshot)
-            for snapshot in self.client.get_all(refs)
-            if snapshot.exists
-        }
+        results = {snapshot.id: _with_id(snapshot) for snapshot in snapshots if snapshot.exists}
 
         logger.info(
             f"Successfully batch-retrieved {len(results)}/{len(ids)} document(s) "
@@ -308,12 +520,10 @@ class FirestoreClient:
         )
         return results
 
-    @_log_firestore_errors(
-        "updating document '{document_id}' in collection '{collection_name}'"
-    )
+    @_operation("updating document '{document_id}' in collection '{collection_name}'")
     def update_document(
         self, collection_name: str, document_id: str, data: dict
-    ) -> bool:
+    ) -> Result[bool]:
         """
         Update fields of an existing document.
 
@@ -344,7 +554,7 @@ class FirestoreClient:
 
         doc_ref = self.client.collection(collection_name).document(document_id)
         try:
-            doc_ref.update(data)
+            yield doc_ref.update(data)
         except exceptions.NotFound:
             logger.info(
                 f"Document '{document_id}' not found in collection "
@@ -357,10 +567,8 @@ class FirestoreClient:
         )
         return True
 
-    @_log_firestore_errors(
-        "deleting document '{document_id}' from collection '{collection_name}'"
-    )
-    def delete_document(self, collection_name: str, document_id: str) -> bool:
+    @_operation("deleting document '{document_id}' from collection '{collection_name}'")
+    def delete_document(self, collection_name: str, document_id: str) -> Result[bool]:
         """
         Delete a document by ID.
 
@@ -380,14 +588,15 @@ class FirestoreClient:
         logger.info(f"Deleting document '{document_id}' from collection '{collection_name}'")
 
         doc_ref = self.client.collection(collection_name).document(document_id)
-        if not doc_ref.get().exists:
+        doc = yield doc_ref.get()
+        if not doc.exists:
             logger.info(
                 f"Document '{document_id}' not found in collection "
                 f"'{collection_name}', nothing to delete"
             )
             return False
 
-        doc_ref.delete()
+        yield doc_ref.delete()
 
         logger.info(
             f"Successfully deleted document '{document_id}' from collection '{collection_name}'"
@@ -401,10 +610,25 @@ class FirestoreClient:
     # chunked to Firestore's limit of 500 operations per commit.
     # ------------------------------------------------------------------
 
-    @_log_firestore_errors("during batch delete")
-    def batch_delete(self, refs: list[firestore.DocumentReference]) -> int:
+    def _batch_delete_steps(self, refs: list) -> _Steps[int]:
+        """Delete `refs` in batches of at most `_BATCH_WRITE_LIMIT`; shared by
+        every bulk-delete method."""
+        deleted = 0
+        for chunk in _chunked(refs, _BATCH_WRITE_LIMIT):
+            batch = self.client.batch()
+            for ref in chunk:
+                batch.delete(ref)
+            yield batch.commit()
+            deleted += len(chunk)
+
+        if deleted:
+            logger.info(f"Batch-deleted {deleted} document(s)")
+        return deleted
+
+    @_operation("during batch delete")
+    def batch_delete(self, refs: list) -> Result[int]:
         """
-        Delete a list of `DocumentReference`s with batched writes, chunked to
+        Delete a list of document references with batched writes, chunked to
         at most `_BATCH_WRITE_LIMIT` (500) operations per commit.
 
         Deleting a reference that doesn't exist is a no-op in Firestore, so the
@@ -412,31 +636,17 @@ class FirestoreClient:
         verified count of documents that existed.
 
         Args:
-            refs: Document references to delete
+            refs: Document references to delete, built from `self.client`
 
         Returns:
             int: Number of delete operations submitted.
         """
-        if not refs:
-            return 0
+        return (yield from self._batch_delete_steps(refs))
 
-        deleted = 0
-        for chunk in _chunked(refs, _BATCH_WRITE_LIMIT):
-            batch = self.client.batch()
-            for ref in chunk:
-                batch.delete(ref)
-            batch.commit()
-            deleted += len(chunk)
-
-        logger.info(f"Batch-deleted {deleted} document(s)")
-        return deleted
-
-    @_log_firestore_errors(
-        "deleting matching documents from collection '{collection_name}'"
-    )
+    @_operation("deleting matching documents from collection '{collection_name}'")
     def delete_matching_documents(
         self, collection_name: str, params: dict, page_size: int = _BATCH_WRITE_LIMIT
-    ) -> int:
+    ) -> Result[int]:
         """
         Delete every document in `collection_name` matching every field in
         `params` (AND logic, equality only), one page at a time.
@@ -462,22 +672,16 @@ class FirestoreClient:
             ValueError: If collection_name or params is invalid, empty or blank
         """
         _require_str("collection_name", collection_name)
-        if not params or any(value is None or value == "" for value in params.values()):
-            raise ValueError(
-                "params must be a non-empty dict of non-blank values — refuses "
-                "to delete an entire collection unfiltered"
-            )
+        _require_scoping_params(params)
 
         collection_ref = self.client.collection(collection_name)
         deleted = 0
         while True:
-            query = collection_ref
-            for field, value in params.items():
-                query = query.where(field, "==", value)
-            page = list(query.select([]).limit(page_size).stream())
+            query = _apply_equality_filters(collection_ref, params)
+            page = yield _Drain(query.select([]).limit(page_size).stream())
             if not page:
                 break
-            deleted += self.batch_delete(
+            deleted += yield from self._batch_delete_steps(
                 [collection_ref.document(snapshot.id) for snapshot in page]
             )
 
@@ -487,17 +691,19 @@ class FirestoreClient:
         )
         return deleted
 
+    @_operation("deleting subcollection " + _SUB_PATH)
     def delete_subcollection(
         self, parent_collection: str, parent_id: str, sub_collection: str
-    ) -> int:
+    ) -> Result[int]:
         """
         Delete every document in `parent_collection/parent_id/sub_collection`
         with a batched delete.
 
-        This loads every document ID in the subcollection into memory first,
-        so use it only for subcollections known to stay small. For one that
-        can grow without bound, use `recursive_delete_document` on the parent
-        (with `count_subdocuments` beforehand if a count is needed).
+        This loads every document ID in the subcollection into memory first
+        (keys only, no field data), so use it only for subcollections known to
+        stay small. For one that can grow without bound, use
+        `recursive_delete_document` on the parent (with `count_subdocuments`
+        beforehand if a count is needed).
 
         Args:
             parent_collection: Name of the top-level collection
@@ -510,14 +716,18 @@ class FirestoreClient:
         Raises:
             ValueError: If any path part is invalid
         """
-        docs = self.find_subdocuments(parent_collection, parent_id, sub_collection)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
-        return self.batch_delete([collection_ref.document(doc["id"]) for doc in docs])
+        snapshots = yield _Drain(collection_ref.select([]).stream())
+        return (
+            yield from self._batch_delete_steps(
+                [collection_ref.document(snapshot.id) for snapshot in snapshots]
+            )
+        )
 
-    @_log_firestore_errors("counting subcollection " + _SUB_PATH)
+    @_operation("counting subcollection " + _SUB_PATH)
     def count_subdocuments(
         self, parent_collection: str, parent_id: str, sub_collection: str
-    ) -> int:
+    ) -> Result[int]:
         """
         Count the documents in `parent_collection/parent_id/sub_collection`
         with a `count()` aggregation query: one round trip, no document data
@@ -535,13 +745,11 @@ class FirestoreClient:
             ValueError: If any path part is invalid
         """
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
-        result = collection_ref.count().get()
+        result = yield collection_ref.count().get()
         return int(result[0][0].value)
 
-    @_log_firestore_errors(
-        "during recursive delete of '{collection_name}/{document_id}'"
-    )
-    def recursive_delete_document(self, collection_name: str, document_id: str) -> int:
+    @_operation("during recursive delete of '{collection_name}/{document_id}'")
+    def recursive_delete_document(self, collection_name: str, document_id: str) -> Result[int]:
         """
         Delete a document and everything nested under it (every
         subcollection, recursively) with Firestore's `recursive_delete`, which
@@ -567,7 +775,7 @@ class FirestoreClient:
         _require_str("document_id", document_id)
 
         doc_ref = self.client.collection(collection_name).document(document_id)
-        total = self.client.recursive_delete(doc_ref)
+        total = yield self.client.recursive_delete(doc_ref)
         logger.info(
             f"Recursively deleted {total} document(s) under '{collection_name}/{document_id}'"
         )
@@ -577,16 +785,16 @@ class FirestoreClient:
     # Subcollections
     #
     # Mirror the top-level methods, for documents nested under a parent
-    # document (`{parent_collection}/{parent_id}/{sub_collection}/{document_id}`). Each
-    # takes the parent path (`parent_collection`, `parent_id`,
+    # document (`{parent_collection}/{parent_id}/{sub_collection}/{document_id}`).
+    # Each takes the parent path (`parent_collection`, `parent_id`,
     # `sub_collection`) plus the same arguments as its top-level counterpart.
     # ------------------------------------------------------------------
 
     def _sub_collection_ref(
         self, parent_collection: str, parent_id: str, sub_collection: str
-    ) -> firestore.CollectionReference:
+    ) -> firestore.CollectionReference | firestore.AsyncCollectionReference:
         """Resolve `parent_collection/parent_id/sub_collection` to a collection
-        reference, validating every path part."""
+        reference, validating every path part. Builds a reference only, no I/O."""
         _require_str("parent_collection", parent_collection)
         _require_str("parent_id", parent_id)
         _require_str("sub_collection", sub_collection)
@@ -597,7 +805,7 @@ class FirestoreClient:
             .collection(sub_collection)
         )
 
-    @_log_firestore_errors("creating document in subcollection " + _SUB_PATH)
+    @_operation("creating document in subcollection " + _SUB_PATH)
     def create_subdocument(
         self,
         parent_collection: str,
@@ -605,7 +813,7 @@ class FirestoreClient:
         sub_collection: str,
         data: dict,
         document_id: str | None = None,
-    ) -> str:
+    ) -> Result[str]:
         """
         Create a new document in `parent_collection/parent_id/sub_collection`.
 
@@ -633,23 +841,21 @@ class FirestoreClient:
         if document_id:
             doc_ref = collection_ref.document(document_id)
             # `create()` raises AlreadyExists instead of overwriting.
-            doc_ref.create(data)
+            yield doc_ref.create(data)
         else:
-            _, doc_ref = collection_ref.add(data)
+            _, doc_ref = yield collection_ref.add(data)
 
         logger.info(f"Successfully created document with ID '{doc_ref.id}' in subcollection {path}")
         return doc_ref.id
 
-    @_log_firestore_errors(
-        "retrieving document '{document_id}' from subcollection " + _SUB_PATH
-    )
+    @_operation("retrieving document '{document_id}' from subcollection " + _SUB_PATH)
     def get_subdocument(
         self,
         parent_collection: str,
         parent_id: str,
         sub_collection: str,
         document_id: str,
-    ) -> dict | None:
+    ) -> Result[dict | None]:
         """
         Retrieve a document by ID from `parent_collection/parent_id/sub_collection`.
 
@@ -671,7 +877,7 @@ class FirestoreClient:
 
         logger.info(f"Retrieving document '{document_id}' from subcollection {path}")
 
-        doc = collection_ref.document(document_id).get()
+        doc = yield collection_ref.document(document_id).get()
         if not doc.exists:
             logger.info(f"Document '{document_id}' not found in subcollection {path}")
             return None
@@ -679,14 +885,14 @@ class FirestoreClient:
         logger.info(f"Successfully retrieved document '{document_id}' from subcollection {path}")
         return _with_id(doc)
 
-    @_log_firestore_errors("listing subcollection " + _SUB_PATH)
+    @_operation("listing subcollection " + _SUB_PATH)
     def find_subdocuments(
         self,
         parent_collection: str,
         parent_id: str,
         sub_collection: str,
         params: dict | None = None,
-    ) -> list[dict]:
+    ) -> Result[list[dict]]:
         """
         Find every document in `parent_collection/parent_id/sub_collection`
         matching all of `params` (AND logic). With no (or empty) `params`,
@@ -714,45 +920,21 @@ class FirestoreClient:
             ValueError: If any path part or params is invalid, or an
                 unsupported operator is used
         """
-        if params is not None and not isinstance(params, dict):
-            raise ValueError("params must be a dictionary or None")
-
+        _require_optional_params(params)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
         path = f"'{parent_collection}/{parent_id}/{sub_collection}'"
 
         logger.info(f"Listing documents in subcollection {path} on fields: {list(params or {})}")
 
-        # Validate every param before building the query, so a malformed param
-        # never produces a partially built (and misleading) query.
-        for field, value in (params or {}).items():
-            if not isinstance(value, (list, tuple)):
-                continue
-            for pair in value:
-                if (
-                    not isinstance(pair, (list, tuple))
-                    or len(pair) != 2
-                    or pair[0] not in _ALLOWED_OPERATORS
-                ):
-                    raise ValueError(
-                        f"params[{field}] must be a list of (operator, value) pairs"
-                    )
-
-        query = collection_ref
-        for field, value in (params or {}).items():
-            if isinstance(value, (list, tuple)):
-                for operator, operand in value:
-                    query = query.where(field, operator, operand)
-            else:
-                query = query.where(field, "==", value)
-
-        results = [_with_id(doc) for doc in query.stream()]
+        _validate_operator_params(params)
+        query = _apply_operator_filters(collection_ref, params)
+        docs = yield _Drain(query.stream())
+        results = [_with_id(doc) for doc in docs]
 
         logger.info(f"Found {len(results)} document(s) in subcollection {path}")
         return results
 
-    @_log_firestore_errors(
-        "updating document '{document_id}' in subcollection " + _SUB_PATH
-    )
+    @_operation("updating document '{document_id}' in subcollection " + _SUB_PATH)
     def update_subdocument(
         self,
         parent_collection: str,
@@ -760,7 +942,7 @@ class FirestoreClient:
         sub_collection: str,
         document_id: str,
         data: dict,
-    ) -> bool:
+    ) -> Result[bool]:
         """
         Update fields of an existing document in
         `parent_collection/parent_id/sub_collection` (uses `update()`, same
@@ -788,7 +970,7 @@ class FirestoreClient:
         logger.info(f"Updating document '{document_id}' in subcollection {path}")
 
         try:
-            collection_ref.document(document_id).update(data)
+            yield collection_ref.document(document_id).update(data)
         except exceptions.NotFound:
             logger.info(
                 f"Document '{document_id}' not found in subcollection {path}, nothing to update"
@@ -798,16 +980,14 @@ class FirestoreClient:
         logger.info(f"Successfully updated document '{document_id}' in subcollection {path}")
         return True
 
-    @_log_firestore_errors(
-        "deleting document '{document_id}' from subcollection " + _SUB_PATH
-    )
+    @_operation("deleting document '{document_id}' from subcollection " + _SUB_PATH)
     def delete_subdocument(
         self,
         parent_collection: str,
         parent_id: str,
         sub_collection: str,
         document_id: str,
-    ) -> bool:
+    ) -> Result[bool]:
         """
         Delete a document by ID from `parent_collection/parent_id/sub_collection`.
 
@@ -830,34 +1010,14 @@ class FirestoreClient:
         logger.info(f"Deleting document '{document_id}' from subcollection {path}")
 
         doc_ref = collection_ref.document(document_id)
-        if not doc_ref.get().exists:
+        doc = yield doc_ref.get()
+        if not doc.exists:
             logger.info(
                 f"Document '{document_id}' not found in subcollection {path}, nothing to delete"
             )
             return False
 
-        doc_ref.delete()
+        yield doc_ref.delete()
 
         logger.info(f"Successfully deleted document '{document_id}' from subcollection {path}")
         return True
-
-
-def _require_str(name: str, value: object) -> None:
-    """Raise ValueError unless `value` is a non-empty string."""
-    if not value or not isinstance(value, str):
-        raise ValueError(f"{name} must be a non-empty string")
-
-
-def _require_data(data: object) -> None:
-    """Raise ValueError unless `data` is a non-empty dict."""
-    if not isinstance(data, dict):
-        raise ValueError("data must be a dictionary")
-    if not data:
-        raise ValueError("data dictionary cannot be empty")
-
-
-def _with_id(snapshot: firestore.DocumentSnapshot) -> dict:
-    """Return a snapshot's data with its document ID added under 'id'."""
-    data = snapshot.to_dict() or {}
-    data["id"] = snapshot.id
-    return data
