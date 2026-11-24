@@ -71,9 +71,8 @@ class FirestoreClient:
     """
     Thin wrapper around `google.cloud.firestore.Client`.
 
-    This is the only place in the app that talks to the Firestore SDK; the
-    rest of the code goes through this class so it can be mocked in tests.
-    Collections are created implicitly when their first document is written
+    Routing all Firestore access through this class keeps the SDK behind one
+    interface that is easy to mock in tests. Collections are created implicitly when their first document is written
     (standard Firestore behavior).
 
     The underlying client is created lazily (only on first use) and can be
@@ -83,10 +82,6 @@ class FirestoreClient:
     Errors from the Firestore API are logged and re-raised unchanged
     (`exceptions.PermissionDenied`, `Unauthenticated`, `DeadlineExceeded`, or
     any other `google.api_core` error). Invalid arguments raise `ValueError`.
-
-    Example:
-        client = FirestoreClient()
-        company_id = client.create_document("companies", {"name": "Acme", "country": "FR"})
     """
 
     def __init__(self, client: firestore.Client | None = None):
@@ -119,7 +114,7 @@ class FirestoreClient:
         Create a new document in `collection_name`.
 
         Args:
-            collection_name: Name of the collection (e.g. "companies")
+            collection_name: Name of the collection
             data: Document data (must be a non-empty dict)
             document_id: Optional document ID. Auto-generated if not provided.
 
@@ -130,10 +125,6 @@ class FirestoreClient:
             ValueError: If collection_name or data is invalid
             exceptions.AlreadyExists: If document_id is given and that document
                 already exists (it is never overwritten)
-
-        Example:
-            company_id = client.create_document("companies", {"name": "Acme"})
-            client.create_document("companies", {"name": "Globex"}, document_id="globex")
         """
         _require_str("collection_name", collection_name)
         _require_data(data)
@@ -161,7 +152,7 @@ class FirestoreClient:
         `params` (AND logic, equality only).
 
         Args:
-            collection_name: Name of the collection (e.g. "contacts")
+            collection_name: Name of the collection
             params: Non-empty dict of field-value pairs to match
 
         Returns:
@@ -169,9 +160,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or params is invalid
-
-        Example:
-            contact = client.find_document("contacts", {"email": "jane@acme.com"})
         """
         _require_str("collection_name", collection_name)
         if not isinstance(params, dict):
@@ -210,7 +198,7 @@ class FirestoreClient:
         every document in the collection is returned.
 
         Args:
-            collection_name: Name of the collection (e.g. "companies")
+            collection_name: Name of the collection
             params: Optional dict of field-value pairs to match
 
         Returns:
@@ -219,10 +207,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or params is invalid
-
-        Example:
-            french_companies = client.find_documents("companies", {"country": "FR"})
-            all_campaigns = client.find_documents("campaigns")
         """
         _require_str("collection_name", collection_name)
         if params is not None and not isinstance(params, dict):
@@ -250,7 +234,7 @@ class FirestoreClient:
         Retrieve a document by ID.
 
         Args:
-            collection_name: Name of the collection (e.g. "companies")
+            collection_name: Name of the collection
             document_id: Firestore document ID
 
         Returns:
@@ -258,9 +242,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or document_id is invalid
-
-        Example:
-            company = client.get_document("companies", company_id)
         """
         _require_str("collection_name", collection_name)
         _require_str("document_id", document_id)
@@ -290,7 +271,7 @@ class FirestoreClient:
         must reject blank IDs should validate before calling this.
 
         Args:
-            collection_name: Name of the collection (e.g. "contacts")
+            collection_name: Name of the collection
             document_ids: Document IDs to fetch
 
         Returns:
@@ -299,10 +280,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or document_ids is invalid
-
-        Example:
-            contacts = client.get_documents("contacts", ["c1", "c2"])
-            missing = [i for i in ["c1", "c2"] if i not in contacts]
         """
         _require_str("collection_name", collection_name)
         if not isinstance(document_ids, list):
@@ -348,7 +325,7 @@ class FirestoreClient:
         document is never created.
 
         Args:
-            collection_name: Name of the collection (e.g. "companies")
+            collection_name: Name of the collection
             document_id: Firestore document ID
             data: Non-empty dict of fields to update
 
@@ -358,9 +335,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name, document_id or data is invalid
-
-        Example:
-            client.update_document("companies", company_id, {"status": "qualified"})
         """
         _require_str("collection_name", collection_name)
         _require_str("document_id", document_id)
@@ -391,7 +365,7 @@ class FirestoreClient:
         Delete a document by ID.
 
         Args:
-            collection_name: Name of the collection (e.g. "companies")
+            collection_name: Name of the collection
             document_id: Firestore document ID
 
         Returns:
@@ -399,9 +373,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or document_id is invalid
-
-        Example:
-            client.delete_document("companies", company_id)
         """
         _require_str("collection_name", collection_name)
         _require_str("document_id", document_id)
@@ -445,10 +416,6 @@ class FirestoreClient:
 
         Returns:
             int: Number of delete operations submitted.
-
-        Example:
-            refs = [client.client.collection("contacts").document(i) for i in ids]
-            client.batch_delete(refs)
         """
         if not refs:
             return 0
@@ -481,10 +448,10 @@ class FirestoreClient:
 
         `params` must be non-empty and no value may be `None` or `""`: this
         refuses to wipe a whole collection unfiltered, or on an accidentally
-        blank scoping value (e.g. a caller that forgot to set `campaign_id`).
+        blank scoping value (e.g. a caller that forgot to set a filter field).
 
         Args:
-            collection_name: Name of the collection (e.g. "outreach_messages")
+            collection_name: Name of the collection
             params: Non-empty dict of non-blank field-value pairs to match
             page_size: Max documents fetched and deleted per round trip
 
@@ -493,9 +460,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or params is invalid, empty or blank
-
-        Example:
-            client.delete_matching_documents("outreach_messages", {"campaign_id": campaign_id})
         """
         _require_str("collection_name", collection_name)
         if not params or any(value is None or value == "" for value in params.values()):
@@ -536,18 +500,15 @@ class FirestoreClient:
         (with `count_subdocuments` beforehand if a count is needed).
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
 
         Returns:
             int: Number of documents deleted.
 
         Raises:
             ValueError: If any path part is invalid
-
-        Example:
-            client.delete_subcollection("companies", company_id, "contacts")
         """
         docs = self.find_subdocuments(parent_collection, parent_id, sub_collection)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
@@ -563,18 +524,15 @@ class FirestoreClient:
         transferred.
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
 
         Returns:
             int: Number of documents currently in the subcollection.
 
         Raises:
             ValueError: If any path part is invalid
-
-        Example:
-            n = client.count_subdocuments("companies", company_id, "contacts")
         """
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
         result = collection_ref.count().get()
@@ -593,7 +551,7 @@ class FirestoreClient:
         exist; only its descendants (if any) are deleted.
 
         Args:
-            collection_name: Name of the top-level collection (e.g. "companies")
+            collection_name: Name of the top-level collection
             document_id: ID of the document to delete along with its subtree
 
         Returns:
@@ -604,9 +562,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If collection_name or document_id is invalid
-
-        Example:
-            client.recursive_delete_document("companies", company_id)
         """
         _require_str("collection_name", collection_name)
         _require_str("document_id", document_id)
@@ -622,7 +577,7 @@ class FirestoreClient:
     # Subcollections
     #
     # Mirror the top-level methods, for documents nested under a parent
-    # document (e.g. `companies/{company_id}/contacts/{contact_id}`). Each
+    # document (`{parent_collection}/{parent_id}/{sub_collection}/{document_id}`). Each
     # takes the parent path (`parent_collection`, `parent_id`,
     # `sub_collection`) plus the same arguments as its top-level counterpart.
     # ------------------------------------------------------------------
@@ -655,9 +610,9 @@ class FirestoreClient:
         Create a new document in `parent_collection/parent_id/sub_collection`.
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
             data: Document data (must be a non-empty dict)
             document_id: Optional document ID. Auto-generated if not provided.
 
@@ -668,11 +623,6 @@ class FirestoreClient:
             ValueError: If any path part or data is invalid
             exceptions.AlreadyExists: If document_id is given and that document
                 already exists (it is never overwritten)
-
-        Example:
-            contact_id = client.create_subdocument(
-                "companies", company_id, "contacts", {"name": "Jane Doe", "role": "CTO"}
-            )
         """
         _require_data(data)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
@@ -704,9 +654,9 @@ class FirestoreClient:
         Retrieve a document by ID from `parent_collection/parent_id/sub_collection`.
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
             document_id: Firestore document ID
 
         Returns:
@@ -714,9 +664,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If any path part is invalid
-
-        Example:
-            contact = client.get_subdocument("companies", company_id, "contacts", contact_id)
         """
         _require_str("document_id", document_id)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
@@ -753,9 +700,9 @@ class FirestoreClient:
         against an array-valued field must be written as `[("==", [...])]`.
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
             params: Optional dict of field filters (plain values or
                 `(operator, value)` pairs)
 
@@ -766,19 +713,6 @@ class FirestoreClient:
         Raises:
             ValueError: If any path part or params is invalid, or an
                 unsupported operator is used
-
-        Example:
-            decision_makers = client.find_subdocuments(
-                "companies", company_id, "contacts", {"is_decision_maker": True}
-            )
-
-            # Range filter: contacts added in July 2026.
-            july_contacts = client.find_subdocuments(
-                "companies",
-                company_id,
-                "contacts",
-                {"created_at": [(">=", "2026-07-01"), ("<=", "2026-07-31T23:59:59")]},
-            )
         """
         if params is not None and not isinstance(params, dict):
             raise ValueError("params must be a dictionary or None")
@@ -833,9 +767,9 @@ class FirestoreClient:
         semantics as `update_document`).
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
             document_id: Firestore document ID
             data: Non-empty dict of fields to update
 
@@ -845,11 +779,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If any path part or data is invalid
-
-        Example:
-            client.update_subdocument(
-                "companies", company_id, "contacts", contact_id, {"status": "contacted"}
-            )
         """
         _require_str("document_id", document_id)
         _require_data(data)
@@ -883,9 +812,9 @@ class FirestoreClient:
         Delete a document by ID from `parent_collection/parent_id/sub_collection`.
 
         Args:
-            parent_collection: Name of the top-level collection (e.g. "companies")
+            parent_collection: Name of the top-level collection
             parent_id: ID of the parent document
-            sub_collection: Name of the subcollection (e.g. "contacts")
+            sub_collection: Name of the subcollection
             document_id: Firestore document ID
 
         Returns:
@@ -893,9 +822,6 @@ class FirestoreClient:
 
         Raises:
             ValueError: If any path part is invalid
-
-        Example:
-            client.delete_subdocument("companies", company_id, "contacts", contact_id)
         """
         _require_str("document_id", document_id)
         collection_ref = self._sub_collection_ref(parent_collection, parent_id, sub_collection)
