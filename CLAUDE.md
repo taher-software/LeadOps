@@ -24,6 +24,7 @@ The platform is built from **specialized agents**, **API-driven integrations**, 
 | Validation / schemas | Pydantic (v2)         |
 | Cloud platform       | Google Cloud (GCP)    |
 | Async messaging      | Cloud Pub/Sub         |
+| Deferred tasks       | Cloud Tasks           |
 | Database             | Firestore             |
 | Scheduled triggers   | Cloud Scheduler       |
 
@@ -47,8 +48,9 @@ backend/
 
 ### Where things go
 
-- **`routers/<resource>/`**: one folder per resource (for example `companies/`, `prospects/`, `campaigns/`). Each folder holds that resource's FastAPI router, its Pydantic request/response schemas, and its service logic. Keep route handlers thin and put business logic in the service.
-- **`async_jobs/`**: one handler per `JobType`. Handlers take a validated Pydantic payload and must be **idempotent**, because Pub/Sub delivers at least once.
+- **`routers/<resource>/`**: one folder per resource (for example `companies/`, `prospects/`, `campaigns/`). Routes in `__init__.py`, request models in `modelsIn.py`, response models in `modelsOut.py`, logic in `services.py`. Every route returns `ApiResponse`. Keep route handlers thin.
+- **`routers/handler/`**: the worker intake for async jobs: `POST /pubsub_job` (Pub/Sub push) and `POST /cloud_task` (Cloud Tasks).
+- **`async_jobs/`**: one handler per `JobType`. Handlers take a validated Pydantic payload and must be **idempotent**, because Pub/Sub and Cloud Tasks deliver at least once.
 - **`gcp/`**: the only place that imports the Google Cloud SDKs. The rest of the app goes through these wrappers so they can be mocked in tests.
 - **`core/`**: app-wide concerns. Configuration comes from environment variables through a Pydantic `BaseSettings` class. Never hard-code project IDs, topic names, or credentials.
 - **`globals/enum/`**: enums shared across modules. `JobType` lists every async job the system can run.
@@ -115,6 +117,9 @@ git config core.hooksPath .githooks
 
 ## Working agreements
 
-- The project is in its **scaffolding phase**. Only the directory structure exists so far, and the `.gitkeep` files only hold empty folders in place.
-- Don't write implementation code until it's requested.
-- Ask before adding new dependencies or GCP services.
+- Talk to the developer in **French**. Write code, comments, docs, specs and commits in **English**.
+- Every task goes through the Gate of the development factory (Lane B inline, or Lane FACTORY on a `feature/<name>` branch). The protocol, roster and parallelism rules are below; the roster's source of truth is `.claude/factory.config.yaml`.
+- Ask before adding new dependencies or GCP services: in Lane FACTORY this happens at `gate.triage`, through the BOM.
+- Never commit or merge unless the developer asks.
+
+@.claude/ORCHESTRATOR.md

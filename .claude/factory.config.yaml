@@ -1,0 +1,90 @@
+# Source of truth for the factory roster. Edit this first, then the agents and skills.
+project: LeadOps
+developer_language: fr
+artifact_language: en
+main_branch: main
+commits: developer            # agents never commit or merge
+default_model: opus
+route_versioning: false
+
+invariants:
+  - Only app/gcp/ imports Google Cloud SDKs; everything else goes through its wrappers
+  - Async job handlers are idempotent (Pub/Sub and Cloud Tasks deliver at least once)
+  - A new job = new JobType value + new handler file + registry entry; existing handlers are never edited to add behavior
+  - Endpoints publish jobs; they never run a handler in-process
+  - Cloud Scheduler never calls business logic directly
+  - Agents talk through jobs and Firestore state, never through direct calls
+  - External APIs (data providers, LLMs, email, CRM) sit behind an integration interface
+  - Firestore collection names are defined in one place; every stored document maps to a Pydantic model validated on write and on read, with UTC created_at/updated_at
+  - Configuration comes only from environment variables via core/config.py Settings; no hard-coded project IDs, topics, queues or credentials
+  - Never log secrets or full personal data
+  - Python 3.12+, full type hints, Pydantic v2 for every input, output, payload and document
+  - New dependencies (requirements.txt) and new GCP services (gcp/**) are declared in the BOM and approved at gate.triage before any agent adds them
+
+components:
+  backend:
+    path: backend/
+    test_first: true
+    checks:
+      test: cd backend && .venv/bin/python -m pytest -q
+      lint: none
+      typecheck: none
+    shared_files:              # any build role may edit these when its unit needs it;
+      - backend/src/app/core/**                # the BOM declares every shared file a unit touches
+      - backend/src/app/globals/**             # (except globals/enum/job_type.py, owned by async)
+      - backend/src/app/gcp/**
+      - backend/requirements.txt
+      - backend/.env.example
+    roles:
+      api:
+        type: build
+        agent: api-agent
+        skill: api
+        model: opus
+        writes:
+          - backend/src/app/routers/<resource>/**   # every router folder except handler/
+        needs: []
+      async:
+        type: build
+        agent: async-agent
+        skill: async
+        model: opus
+        writes:
+          - backend/src/app/async_jobs/**
+          - backend/src/app/routers/handler/**
+          - backend/src/app/globals/enum/job_type.py
+          - the publish call inside the triggering routers/<resource>/services.py
+        needs:
+          - role: api
+            when: the job is published from a service built or changed by an api unit of the same feature
+      test:
+        type: test
+        agent: test-agent
+        skill: test
+        model: opus
+        writes:
+          - backend/tests/**
+      review:
+        type: review
+        agent: review-agent
+        skill: review
+        model: opus
+        mode: cross-cutting      # one pass per feature, after every build unit is done
+        writes:
+          - .claude/reviews/**
+
+  # Pending: the `ai` role (agents and LLM integrations) is being designed separately.
+  # No agent or skill exists for it until it is added here.
+
+orchestrator_writes:            # the main thread's own scope (see ORCHESTRATOR.md, Rules)
+  - backend/src/app/main.py     # FastAPI app and its include_router lines
+  - Cloud Tasks settings in backend/src/app/core/config.py and backend/.env.example
+  - README.md and optional backend/docs/features/<feature>.md
+
+docs:
+  readme: orchestrator                       # README.md at the repo root
+  feature_docs: orchestrator, optional       # backend/docs/features/<feature>.md, only when worth it (decision in the BOM)
+  in_code: built by api and async            # OpenAPI metadata, Field descriptions, Google docstrings
+
+delivery:
+  integration: none                          # no integration node, no gate.delivery
