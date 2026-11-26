@@ -18,6 +18,7 @@ invariants:
   - Firestore collection names are defined in one place; every stored document maps to a Pydantic model validated on write and on read, with UTC created_at/updated_at
   - Configuration comes only from environment variables via core/config.py Settings; no hard-coded project IDs, topics, queues or credentials
   - Never log secrets or full personal data
+  - Only app/llm/ imports the LLM SDK (openai); model IDs and keys come from Settings
   - Python 3.12+, full type hints, Pydantic v2 for every input, output, payload and document
   - New dependencies (requirements.txt) and new GCP services (gcp/**) are declared in the BOM and approved at gate.triage before any agent adds them
 
@@ -42,21 +43,36 @@ components:
         skill: api
         model: opus
         writes:
-          - backend/src/app/routers/<resource>/**   # every router folder except handler/
-        needs: []
+          - backend/src/app/routers/<resource>/**   # every router folder except handler/ and agents.py
+        needs:
+          - role: ai
+            when: the service imports a routers/<resource>/agents.py built or changed by an ai unit of the same feature
       async:
         type: build
         agent: async-agent
         skill: async
         model: opus
         writes:
-          - backend/src/app/async_jobs/**
+          - backend/src/app/async_jobs/**            # except async_jobs/agents/, owned by ai
           - backend/src/app/routers/handler/**
           - backend/src/app/globals/enum/job_type.py
           - the publish call inside the triggering routers/<resource>/services.py
         needs:
           - role: api
             when: the job is published from a service built or changed by an api unit of the same feature
+          - role: ai
+            when: the handler runs an async_jobs/agents/<agent>.py built or changed by an ai unit of the same feature
+      ai:
+        type: build
+        agent: ai-agent
+        skill: ai
+        model: opus
+        provider: openai                          # approved dependency: openai
+        writes:
+          - backend/src/app/llm/**
+          - backend/src/app/async_jobs/agents/**
+          - backend/src/app/routers/<resource>/agents.py
+        needs: []
       test:
         type: test
         agent: test-agent
@@ -72,9 +88,6 @@ components:
         mode: cross-cutting      # one pass per feature, after every build unit is done
         writes:
           - .claude/reviews/**
-
-  # Pending: the `ai` role (agents and LLM integrations) is being designed separately.
-  # No agent or skill exists for it until it is added here.
 
 orchestrator_writes:            # the main thread's own scope (see ORCHESTRATOR.md, Rules)
   - backend/src/app/main.py     # FastAPI app and its include_router lines

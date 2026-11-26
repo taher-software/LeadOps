@@ -34,7 +34,7 @@ A Lane FACTORY change is one directed graph. Every unit has this shape:
 ```json
 {
   "id": "role.short_name",
-  "owner": "orchestrator | api | async | test | review | HUMAN",
+  "owner": "orchestrator | api | async | ai | test | review | HUMAN",
   "produces": "the artifact this node makes",
   "depends_on": [{"id": "other.node", "edge": "needs | gates | observes"}],
   "acceptance": "how we know it is done",
@@ -59,16 +59,18 @@ contract.bom ──needs──▶ gate.triage (HUMAN)
                              ▼
                        gate.tests (HUMAN)
                              │ gates
-                ┌────────────┴────────────┐
-                ▼                         ▼
-           api.<unit> ...  ──needs*──▶  async.<unit> ...
-                └────────────┬────────────┘
+          ┌──────────────────┼──────────────────┐
+          ▼                  ▼                  ▼
+     ai.<unit> ...      api.<unit> ...     async.<unit> ...
+          │ needs*           │ needs*           ▲
+          └──────────────────┴──────────────────┘
                              │ observes (all build units)
                              ▼
                       review.crosscut        non-blocking, one report per feature
 
-* only for the specific async unit that publishes from that api unit's service,
-  or that declares the same shared file
+* unit to unit only: an api unit needs the ai unit whose agents.py its service imports;
+  an async unit needs the api unit whose service it publishes from and the ai unit whose
+  agent its handler runs; any two units declaring the same shared file are serialized
 ```
 
 If the developer waives test-first, the waiver is recorded in the BOM's Decisions section and
@@ -98,6 +100,10 @@ small units so that as many as possible run at once.
 | Pair | Verdict | Condition / reason |
 |---|---|---|
 | api ↔ async | conditional | async unit `needs` the api unit when it publishes from that unit's `services.py`, or when both declare the same shared file |
+| ai ↔ api | conditional | api unit `needs` the ai unit whose `routers/<r>/agents.py` its service imports, or when both declare the same shared file |
+| ai ↔ async | conditional | async unit `needs` the ai unit whose `async_jobs/agents/<a>.py` its handler runs, or when both declare the same shared file |
+| ai ↔ test | never | `gate.tests` separates them |
+| ai ↔ review | parallel | review observes |
 | api ↔ test | never | `gate.tests` separates them: frozen tests come first |
 | async ↔ test | never | `gate.tests` separates them |
 | api ↔ review | parallel | review observes, writes only `.claude/reviews/` |
@@ -169,6 +175,8 @@ Sections:
 # <feature>
 ## Goal
 ## Contract            endpoints (method, path, modelsIn, modelsOut, errors raised),
+                       agents (module, run/clear signatures, input/output models, tier per step,
+                       cache decision, context job or endpoint),
                        jobs (JobType, payload model, transport, trigger site, idempotency key),
                        Firestore documents (collection, model, document id)
 ## Triage              A / B / C items
@@ -192,5 +200,6 @@ Sections:
   Lane FACTORY these are `orchestrator.<x>` nodes of the graph, written inline with the
   relevant skill loaded; an endpoint or worker-route test that goes through the app `needs`
   the matching `orchestrator.mount_<router>` node.
-- The `ai` role is pending: until it is added to the config, LLM work is a Lane B task or an
-  A item, never improvised by api or async.
+- LLM work belongs to `ai`: api and async never call the LLM client or write a prompt; they
+  import the agent module the ai unit produced. Endpoint vs job for an agent, the model tier
+  and the result cache are A items of the BOM.

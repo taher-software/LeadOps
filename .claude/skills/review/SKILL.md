@@ -55,6 +55,19 @@ developer reads the severity counts first.
 - [ ] Right transport (Pub/Sub vs Cloud Tasks) for the BOM's stated need
 - [ ] Handler logs job id, type, outcome only
 
+## AI layer (`llm/`, `async_jobs/agents/`, `routers/<r>/agents.py`)
+
+- [ ] `openai` imported only in `llm/`; no model ID or key in code
+- [ ] Tier per call matches the BOM; `LARGE` justified
+- [ ] Structured output into a Pydantic model; `max_output_tokens` bounded
+- [ ] Stable prompt prefix, `PROMPT_VERSION`, no dynamic data in the prefix, minimal input
+- [ ] No step that code could do, no two calls where one would do
+- [ ] Cache and checkpoints as the BOM decided; `clear` called by the handler after the completion marker
+- [ ] No retry loop around a call; job client `max_retries=0`, endpoint client `max_retries=2`
+- [ ] Invalid output: one corrective call, then `LLMOutputError`
+- [ ] No prompt, input or output in logs
+- [ ] Cost per run reported in the hand-off and plausible
+
 ## Cross-cutting (the seams)
 
 - [ ] Same entity, same field names and types across `modelsIn`, documents, payloads, `modelsOut`
@@ -73,6 +86,7 @@ developer reads the severity counts first.
 - Endpoint running a handler in-process, or Cloud Scheduler wired to business logic
 - Agents (product agents) calling each other directly instead of through jobs / Firestore
 - External API (LLM, data provider, email, CRM) called without its integration interface
+- A service or handler calling the LLM client or holding a prompt instead of importing the agent module
 - Collection, topic, queue or project names hard-coded
 - Raw dict written to Firestore without a model
 - Secrets or full personal data in logs, error details or payloads

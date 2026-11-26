@@ -25,6 +25,7 @@ The platform is built from **specialized agents**, **API-driven integrations**, 
 | Cloud platform       | Google Cloud (GCP)    |
 | Async messaging      | Cloud Pub/Sub         |
 | Deferred tasks       | Cloud Tasks           |
+| LLM provider         | OpenAI (via `app/llm`) |
 | Database             | Firestore             |
 | Scheduled triggers   | Cloud Scheduler       |
 
@@ -40,6 +41,7 @@ backend/
 │       ├── async_jobs/      async job handlers triggered by Pub/Sub messages
 │       ├── core/            settings/config, logging, shared dependencies, errors
 │       ├── gcp/             Google Cloud clients (Firestore, Pub/Sub, ...)
+│       ├── llm/             LLM client (OpenAI), the only place that imports the LLM SDK
 │       ├── globals/
 │       │   └── enum/        shared enums, including JobType
 │       └── routers/         one folder per API resource

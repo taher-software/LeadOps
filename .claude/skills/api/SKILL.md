@@ -96,6 +96,13 @@ leaves nothing half-done, and undo what was created (compensating action) on fai
 current `FirestoreClient` exposes no transaction: if a unit needs one, declare it in the BOM
 (change to `gcp/firestore.py`).
 
+## AI calls
+
+A service that needs an AI answer imports `routers/<resource>/agents.py` (owned by ai-agent)
+and awaits its `run(...)`. Never import `openai` or the `llm/` client, never write a prompt.
+Map the agent's errors to HTTP codes as the BOM states (for example `LLMTransientError` after
+the SDK retries → 503).
+
 ## Triggering async work
 
 An endpoint never runs a job. It publishes one, and that publish call is written by

@@ -33,6 +33,8 @@ Pytest config (created by the first test unit, in `backend/pytest.ini`): `python
 | Endpoints | `tests/routers/test_<resource>.py` |
 | Worker routes | `tests/routers/test_handler.py` |
 | Async handlers | `tests/async_jobs/test_<job>.py` |
+| AI agents | `tests/async_jobs/agents/test_<agent>.py`, `tests/routers/<resource>/test_agents.py` |
+| LLM client | `tests/llm/test_client.py` |
 | Endpoint → publish → handler paths | `tests/integration/test_<feature>.py` |
 | GCP wrappers / helpers | `tests/gcp/`, `tests/globals/`, `tests/core/` (only when a unit says so) |
 | Factories | `tests/factories/<resource>.py` |
@@ -47,6 +49,7 @@ Pytest config (created by the first test unit, in `backend/pytest.ini`): `python
 | `fake_db` | a fresh in-memory `FakeFirestore` per test, installed by monkeypatching `firestore.Client` / `firestore.AsyncClient` as seen from `app.gcp.firestore`, so every module using the getters gets it with no per-module patch |
 | `publish_spy` | replaces `pubsub_v1.PublisherClient` as seen from `app.gcp.pub_sub` with a fake that records `(topic, data, attributes)` and returns a resolved future |
 | `task_spy` | same idea for the Cloud Tasks SDK client used by `app.gcp.cloud_tasks` (once it exists) |
+| `llm_fake` | replaces `AsyncOpenAI` as seen from `app.llm.client` with a fake that returns **recorded responses** (fixtures in `tests/llm/recordings/`) or raises a chosen error (429, 5xx, timeout, 400), and records each call (model, max output tokens) |
 | `client` | an `httpx.AsyncClient` on `ASGITransport(app=<the FastAPI app>)` |
 | `no_real_network` (autouse) | any construction of a real GCP or HTTP client not replaced by a fake fails the test |
 
@@ -127,6 +130,17 @@ Neutralize the backoff wait (monkeypatch `asyncio.sleep` in the handler module, 
 [ ] retries exhausted returns 503 with status failed (so the broker redelivers)
 ```
 
+**Per AI agent** (with `llm_fake`, never a real call)
+```text
+[ ] valid recorded response is parsed into the output model
+[ ] uses the tier stated in the BOM (assert the model sent) and a bounded max output tokens
+[ ] cache hit: second run with the same input makes no call                (when cached)
+[ ] resumes from checkpoints: steps already stored make no call            (job agents)
+[ ] clear(job_id) deletes only that job's checkpoints                      (job agents)
+[ ] invalid output: one corrective call, then LLMOutputError
+[ ] 429 / 5xx / timeout raise LLMTransientError; 400 / 401 raise LLMRequestError
+```
+
 **Per integration path**: endpoint → publish (spy) → handler fed with the spied message →
 side effect, plus one failure propagation case.
 
@@ -168,5 +182,6 @@ owning unit. Never modify production code.
 - `MagicMock` in place of `fake_db`.
 - Making an endpoint run its handler in-process instead of asserting the publish.
 - Auth, role or tenant scenarios: LeadOps has none.
+- A real OpenAI call, or a paid evaluation run, in the suite.
 - Django/ORM idioms.
 - One test covering create → list → update → delete.

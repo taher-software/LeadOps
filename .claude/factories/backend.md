@@ -1,6 +1,6 @@
 # Backend playbook
 
-**Path**: `backend/` · **Stack**: FastAPI, Pydantic v2, Firestore, Pub/Sub, Cloud Tasks ·
+**Path**: `backend/` · **Stack**: FastAPI, Pydantic v2, Firestore, Pub/Sub, Cloud Tasks, OpenAI ·
 **test_first**: true · **Checks**: `cd backend && .venv/bin/python -m pytest -q` (lint and
 typecheck: none).
 
@@ -11,6 +11,7 @@ typecheck: none).
 | Tests | `test-agent` | One test unit per feature: the frozen suite derived from the BOM |
 | API | `api-agent` | One endpoint, or one cohesive endpoint group of a resource |
 | Async | `async-agent` | One job: type, payload, handler, registration, publish call; or one worker-route / transport change |
+| AI | `ai-agent` | One product agent or LLM call (prompt, models, tier, cache, checkpoints), or one change to the `llm/` OpenAI client |
 | Review | `review-agent` | One cross-cutting pass per feature, after every build unit |
 
 ## Typical split
@@ -31,5 +32,5 @@ typecheck: none).
 - Exists: `gcp/firestore.py`, `gcp/pub_sub.py`, cached getters in `gcp/__init__.py`,
   `core/config.py`, `globals/response.py` (`ApiResponse`), `globals/error.py` (`Error`),
   `globals/enum/` (`JobType` empty, `Status`), `routers/handler/modelsIn.py` (`JobMessage`).
-- Missing: FastAPI app, any router, any handler, worker routes, Cloud Tasks wrapper,
+- Missing: FastAPI app, any router, any handler, worker routes, Cloud Tasks wrapper, `llm/` client,
   collections module, tests and their dependencies (pytest is not installed yet).

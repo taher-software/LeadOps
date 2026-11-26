@@ -25,6 +25,7 @@ to Pub/Sub (or calls an endpoint that publishes); it never calls a handler.
 | `routers/handler/__init__.py` | the two worker routes |
 | `async_jobs/__init__.py` | the registry: a plain `dict[JobType, Handler]` |
 | `async_jobs/<job>.py` | one handler per job, in its own file |
+| `async_jobs/agents/<agent>.py` | AI agents run by handlers: **owned by ai-agent**, you only import and call them |
 | `async_jobs/payloads/<job>.py` | the job's Pydantic payload model, importable by the publishing service without importing the handler |
 | `gcp/cloud_tasks.py` | Cloud Tasks wrapper (**does not exist yet**; see below) |
 
@@ -125,9 +126,14 @@ Cloud Tasks stops with an anomaly instead of naming them.
    side effect. Use a deterministic document id (the `job_id` or a business key) with
    `create_document(..., document_id=...)` and treat `AlreadyExists` as "already done", or
    check the document state before any side effect.
-4. Register `JobType.X: handler` in `async_jobs/__init__.py`. To add behavior, add a new job;
+4. **Handlers that run an AI agent** call `await <agent>.run(job.job_id, data)`, store the
+   result, record the completion marker, **then** `await <agent>.clear(job.job_id)` to delete
+   the agent's checkpoints. Let `LLMTransientError` propagate (backoff retries it);
+   `LLMRequestError` and `LLMOutputError` are `FunctionalJobError`s. Never call the LLM client
+   or write a prompt in a handler.
+5. Register `JobType.X: handler` in `async_jobs/__init__.py`. To add behavior, add a new job;
    never edit an existing handler for it.
-5. Logs: job id, job type, outcome. Never the payload values or personal data.
+6. Logs: job id, job type, outcome. Never the payload values or personal data.
 
 ## Firestore
 
