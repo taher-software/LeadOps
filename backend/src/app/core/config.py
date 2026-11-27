@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     # Seconds to wait for Pub/Sub to confirm a publish before failing.
     pubsub_publish_timeout: float = 30.0
 
+    # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+    log_level: str = "INFO"
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
