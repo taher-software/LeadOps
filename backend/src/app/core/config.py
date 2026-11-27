@@ -21,6 +21,21 @@ class Settings(BaseSettings):
     # Seconds to wait for Pub/Sub to confirm a publish before failing.
     pubsub_publish_timeout: float = 30.0
 
+    # Cloud Tasks (optional: only the jobs sent through Cloud Tasks need them; the
+    # getters in app.gcp raise a clear error naming what is missing).
+    # Queue region, e.g. europe-west1.
+    cloud_tasks_location: str | None = None
+    # Queue ID (not the full path); create the queue in the console first.
+    cloud_tasks_queue: str | None = None
+    # Base URL of this API as deployed (e.g. the Cloud Run service URL); tasks are
+    # POSTed to its /cloud_task route, and it is also the OIDC audience.
+    cloud_tasks_service_url: str | None = None
+    # Service account whose OIDC token signs each task request. Optional: when unset,
+    # the service account the app runs as is used (a local user login must impersonate one).
+    cloud_tasks_service_account: str | None = None
+    # Seconds to wait for Cloud Tasks to accept a task before failing.
+    cloud_tasks_timeout: float = 30.0
+
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"
 

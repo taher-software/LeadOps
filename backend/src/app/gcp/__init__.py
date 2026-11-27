@@ -16,6 +16,11 @@ created lazily, so nothing connects to GCP until the first real call.
     message_id = get_pubsub_client().publish(job, **job.attributes)
     message_id = await get_async_pubsub_client().publish(job, **job.attributes)
 
+    from app.gcp import get_async_cloud_tasks_client, get_cloud_tasks_client
+
+    name = get_cloud_tasks_client().create_task(job, task_id=job.job_id)
+    name = await get_async_cloud_tasks_client().create_task(job, task_id=job.job_id, delay=delay)
+
 The getters also work as FastAPI dependencies, e.g.
 `db: FirestoreClient = Depends(get_async_firestore_client)`, which tests can
 replace through `app.dependency_overrides`. Call `<getter>.cache_clear()` to
@@ -25,22 +30,36 @@ loop, since an async client stays tied to the loop it first ran on).
 The Pub/Sub getters read the project and topic from settings
 (`GOOGLE_CLOUD_PROJECT`, `PUBSUB_JOBS_TOPIC`). At shutdown, call `.close()`
 on any Pub/Sub client that was created, to flush queued messages.
+
+The Cloud Tasks getters read the queue and target from the optional
+`CLOUD_TASKS_*` settings and raise a `RuntimeError` naming any that is missing,
+so the app starts without them until a job needs Cloud Tasks. Tasks are POSTed
+to the `/cloud_task` worker route of `CLOUD_TASKS_SERVICE_URL` and signed as
+`CLOUD_TASKS_SERVICE_ACCOUNT`, or, when unset, as the service account the app
+runs as.
 """
 
 from functools import lru_cache
 
 from ..core.config import get_settings
+from .cloud_tasks import CloudTasksClient
 from .firestore import FirestoreClient
 from .pub_sub import PubSubClient
 
 __all__ = [
+    "CloudTasksClient",
     "FirestoreClient",
     "PubSubClient",
+    "get_async_cloud_tasks_client",
     "get_async_firestore_client",
     "get_async_pubsub_client",
+    "get_cloud_tasks_client",
     "get_firestore_client",
     "get_pubsub_client",
 ]
+
+# Path of the worker route that receives Cloud Tasks (routers/handler).
+CLOUD_TASK_ROUTE = "/cloud_task"
 
 
 @lru_cache(maxsize=1)
@@ -75,3 +94,47 @@ def get_pubsub_client() -> PubSubClient:
 def get_async_pubsub_client() -> PubSubClient:
     """Return the shared async publisher for the jobs topic."""
     return _jobs_pubsub_client(is_async=True)
+
+
+def _jobs_cloud_tasks_client(is_async: bool) -> CloudTasksClient:
+    settings = get_settings()
+    required = {
+        "CLOUD_TASKS_LOCATION": settings.cloud_tasks_location,
+        "CLOUD_TASKS_QUEUE": settings.cloud_tasks_queue,
+        "CLOUD_TASKS_SERVICE_URL": settings.cloud_tasks_service_url,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        raise RuntimeError(f"Cloud Tasks is not configured: set {', '.join(missing)}")
+
+    service_url = str(settings.cloud_tasks_service_url).rstrip("/")
+    return CloudTasksClient(
+        project_id=settings.google_cloud_project,
+        location=str(settings.cloud_tasks_location),
+        queue=str(settings.cloud_tasks_queue),
+        target_url=f"{service_url}{CLOUD_TASK_ROUTE}",
+        service_account_email=settings.cloud_tasks_service_account,
+        is_async=is_async,
+        timeout=settings.cloud_tasks_timeout,
+        audience=service_url,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_cloud_tasks_client() -> CloudTasksClient:
+    """Return the shared blocking Cloud Tasks client for the jobs queue.
+
+    Raises:
+        RuntimeError: If a Cloud Tasks setting is missing (the message names it).
+    """
+    return _jobs_cloud_tasks_client(is_async=False)
+
+
+@lru_cache(maxsize=1)
+def get_async_cloud_tasks_client() -> CloudTasksClient:
+    """Return the shared async Cloud Tasks client for the jobs queue.
+
+    Raises:
+        RuntimeError: If a Cloud Tasks setting is missing (the message names it).
+    """
+    return _jobs_cloud_tasks_client(is_async=True)

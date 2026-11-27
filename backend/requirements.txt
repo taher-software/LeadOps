@@ -1,6 +1,7 @@
 fastapi==0.165.0
 google-cloud-firestore==2.34.1
 google-cloud-pubsub==2.44.0
+google-cloud-tasks==2.26.0
 pydantic-settings==2.16.3
 pydantic==2.14.4
 uvicorn[standard]==0.54.0
