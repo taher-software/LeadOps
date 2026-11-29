@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +36,19 @@ class Settings(BaseSettings):
     cloud_tasks_service_account: str | None = None
     # Seconds to wait for Cloud Tasks to accept a task before failing.
     cloud_tasks_timeout: float = 30.0
+
+    # Google Drive (optional: the getters in app.gcp raise a clear error naming what is
+    # missing). Drive is accessed as one Google user through an OAuth refresh token; get
+    # it once with scripts/drive_oauth_consent.py.
+    # ID and secret of the OAuth client (type "Desktop app") in the GCP console.
+    drive_client_id: str | None = None
+    drive_client_secret: SecretStr | None = None
+    # Refresh token of the Google user whose Drive is used.
+    drive_refresh_token: SecretStr | None = None
+    # Folder that uploads go to by default (the ID in the folder's URL); unset = My Drive root.
+    drive_folder_id: str | None = None
+    # Seconds to wait for each HTTP request to Drive.
+    drive_timeout: float = 60.0
 
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"

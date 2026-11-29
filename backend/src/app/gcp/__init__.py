@@ -37,23 +37,37 @@ so the app starts without them until a job needs Cloud Tasks. Tasks are POSTed
 to the `/cloud_task` worker route of `CLOUD_TASKS_SERVICE_URL` and signed as
 `CLOUD_TASKS_SERVICE_ACCOUNT`, or, when unset, as the service account the app
 runs as.
+
+    from app.gcp import get_async_drive_client, get_drive_client
+
+    file_id = get_drive_client().upload(pdf_bytes, "proposal.pdf", mime_type="application/pdf")
+    content = await get_async_drive_client().download(file_id)
+
+The Drive getters act as one Google user (not a service account) through the
+optional `DRIVE_CLIENT_ID`, `DRIVE_CLIENT_SECRET` and `DRIVE_REFRESH_TOKEN`
+settings, and raise a `RuntimeError` naming any that is missing. Uploads go to
+`DRIVE_FOLDER_ID` when set, otherwise to the root of the user's My Drive.
 """
 
 from functools import lru_cache
 
 from ..core.config import get_settings
 from .cloud_tasks import CloudTasksClient
+from .drive import DriveClient
 from .firestore import FirestoreClient
 from .pub_sub import PubSubClient
 
 __all__ = [
     "CloudTasksClient",
+    "DriveClient",
     "FirestoreClient",
     "PubSubClient",
     "get_async_cloud_tasks_client",
+    "get_async_drive_client",
     "get_async_firestore_client",
     "get_async_pubsub_client",
     "get_cloud_tasks_client",
+    "get_drive_client",
     "get_firestore_client",
     "get_pubsub_client",
 ]
@@ -138,3 +152,45 @@ def get_async_cloud_tasks_client() -> CloudTasksClient:
         RuntimeError: If a Cloud Tasks setting is missing (the message names it).
     """
     return _jobs_cloud_tasks_client(is_async=True)
+
+
+def _drive_client(is_async: bool) -> DriveClient:
+    settings = get_settings()
+    required = {
+        "DRIVE_CLIENT_ID": settings.drive_client_id,
+        "DRIVE_CLIENT_SECRET": settings.drive_client_secret,
+        "DRIVE_REFRESH_TOKEN": settings.drive_refresh_token,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        raise RuntimeError(f"Google Drive is not configured: set {', '.join(missing)}")
+
+    assert settings.drive_client_secret is not None and settings.drive_refresh_token is not None
+    return DriveClient(
+        client_id=str(settings.drive_client_id),
+        client_secret=settings.drive_client_secret.get_secret_value(),
+        refresh_token=settings.drive_refresh_token.get_secret_value(),
+        default_folder_id=settings.drive_folder_id or None,
+        is_async=is_async,
+        timeout=settings.drive_timeout,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_drive_client() -> DriveClient:
+    """Return the shared blocking Drive client.
+
+    Raises:
+        RuntimeError: If a Drive setting is missing (the message names it).
+    """
+    return _drive_client(is_async=False)
+
+
+@lru_cache(maxsize=1)
+def get_async_drive_client() -> DriveClient:
+    """Return the shared async Drive client.
+
+    Raises:
+        RuntimeError: If a Drive setting is missing (the message names it).
+    """
+    return _drive_client(is_async=True)
