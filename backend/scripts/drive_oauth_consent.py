@@ -2,7 +2,7 @@
 Get the Google Drive refresh token the app uses (`DRIVE_REFRESH_TOKEN`). Run it once, locally.
 
     cd backend
-    .venv/bin/python scripts/drive_oauth_consent.py            # reads DRIVE_CLIENT_ID / _SECRET from the env
+    .venv/bin/python scripts/drive_oauth_consent.py            # reads DRIVE_CLIENT_ID / _SECRET from the env or .env
     .venv/bin/python scripts/drive_oauth_consent.py --client-id ... --client-secret ...
 
 Before running it, in the GCP console (APIs & Services):
@@ -17,7 +17,7 @@ app will use, and it prints the refresh token. Put it in `backend/.env` (or the
 deployed service's environment) and never commit it: it gives full access to that
 Drive until revoked (https://myaccount.google.com/permissions).
 
-Standard library only: nothing to install.
+Only needs python-dotenv, already installed with pydantic-settings.
 """
 
 import argparse
@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from dotenv import load_dotenv
 
 AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -65,6 +66,7 @@ def _wait_for_code(expected_state: str) -> tuple[http.server.HTTPServer, dict[st
 
 
 def main() -> int:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=(__doc__ or "").strip().split("\n\n")[0])
     parser.add_argument("--client-id", default=os.environ.get("DRIVE_CLIENT_ID"))
     parser.add_argument("--client-secret", default=os.environ.get("DRIVE_CLIENT_SECRET"))
