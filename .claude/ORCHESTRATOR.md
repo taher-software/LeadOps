@@ -21,6 +21,7 @@ agents, check their reports and talk to the developer.
 
 ## 2. In-flight work
 
+- Product code written before `gate.tests` opened is set aside, never continued.
 - Linked to a **finished** feature branch: continue on that branch, re-run only the affected
   units.
 - Linked to **running** work: stop and restart if the new input invalidates it, otherwise let
@@ -48,33 +49,37 @@ A Lane FACTORY change is one directed graph. Every unit has this shape:
 | `gates` | A is a human decision | B waits for the developer. You can never satisfy it |
 | `observes` | B reads A, nobody depends on B | B runs any time after A, never blocks or fails the graph |
 
-Default shape (backend is `test_first: true`, no integration role):
+Default shape (backend is `test_first: true`, no integration role). The feature is estimated and
+split into slices at `gate.triage`, then this graph runs once **per slice**:
 
 ```text
-contract.bom ──needs──▶ gate.triage (HUMAN)
+contract.bom ──needs──▶ gate.triage (HUMAN: contract, slices, time estimate)
+                             │ gates
+   ┌─ SLICE ─────────────────▼──────────────────────────┐
+   │                   test.<slice>                     │
+   │                         │ needs                    │
+   │                   gate.tests (HUMAN)               │
+   │                         │ gates                    │
+   │      ai.<unit> ...  api.<unit> ...  async.<unit>   │
+   │                         │ observes (build units)   │
+   │                   review.crosscut                  │
+   │                         │                          │
+   │                   gate.code (HUMAN)                │
+   └─────────────────────────┬──────────────────────────┘
                              │ gates
                              ▼
-                       test.<feature>
-                             │ needs
-                             ▼
-                       gate.tests (HUMAN)
-                             │ gates
-          ┌──────────────────┼──────────────────┐
-          ▼                  ▼                  ▼
-     ai.<unit> ...      api.<unit> ...     async.<unit> ...
-          │ needs*           │ needs*           ▲
-          └──────────────────┴──────────────────┘
-                             │ observes (all build units)
-                             ▼
-                      review.crosscut        non-blocking, one report per feature
+                next slice, or the feature is delivered
 
-* unit to unit only: an api unit needs the ai unit whose agents.py its service imports;
-  an async unit needs the api unit whose service it publishes from and the ai unit whose
-  agent its handler runs; any two units declaring the same shared file are serialized
+unit to unit: an api unit needs the ai unit whose agents.py its service imports; an async unit
+needs the api unit whose service it publishes from and the ai unit whose agent its handler runs;
+any two units declaring the same shared file are serialized
 ```
 
 If the developer waives test-first, the waiver is recorded in the BOM's Decisions section and
-build units are gated directly by `gate.triage`.
+the build units of the slice are gated by the previous gate.
+
+`gate.code` is the developer's: `review.crosscut` informs it but never blocks it. Code review
+corrections go back to the unit concerned, then to `gate.code` again.
 
 ## 4. Parallelism
 
@@ -115,13 +120,14 @@ small units so that as many as possible run at once.
 ```text
 1. GATE         Lane B or Lane FACTORY
 2. BRANCH       new feature/<name> branch, or the in-flight one
-3. BUILD GRAPH  contract.bom first, then one node per unit, every edge typed
+3. BUILD GRAPH  contract.bom first, then slice by slice, one node per unit, every edge typed
 4. LOOP         ready = all edges satisfied
                 dispatch at most one ready node per role, in parallel
                 collect reports, check each against its acceptance
                 mark done or error, then re-evaluate
 5. HALT         on a gates edge: hand over the artifact and wait
-6. REPORT       what is done, blocked and on whom, what was left ungated
+6. LOG          stamp each step of the slice in the time log (§10)
+7. REPORT       what is done, blocked and on whom, what was left ungated, the updated estimate
 ```
 
 An `error` node leaves its `needs` and `gates` dependents pending while the rest of the graph
@@ -134,34 +140,46 @@ output before hand-off (**firewall**). Bad input is rejected, never built on.
 files including shared files, assigned frozen tests) and the upstream contracts it consumes.
 Never paste the skill: each agent preloads its own.
 
-## 6. The test-first gate
+## 6. Slices and the test-first gate
 
-Mandatory for every Lane FACTORY change (backend is `test_first: true`).
+A feature is delivered as a sequence of slices. A slice is the smallest increment that is useful
+and reviewable: its tests in about 20 minutes, its code in 20 to 60 (`review_minutes`).
 
-**Scenario triage**, once `contract.bom` is done, written in French, short:
-- **A, business decision**: a product call. Each item is a question whose answer changes what
-  gets built. New dependencies and new GCP services are always A items. The developer decides.
-- **B, normal**: follows from the contract. Goes to `test-agent`.
-- **C, low relevance**: listed and not tested, never silently dropped.
+For each slice: tests -> developer review -> implementation -> developer review -> next slice.
 
-Then:
-1. `test-agent` derives scenarios from the contract, **never from implementation code**.
-2. It delivers a suite that **fails for the right reason**, plus the plain-language scenario
-   list, the run output and one line per test explaining the failure.
-3. The developer validates or rejects. A wrong interface is fixed in the contract here.
-4. **Validated tests are frozen.** A build agent never edits one. A wrong test is an anomaly
-   raised to the developer.
-5. The BOM assigns each frozen test to one build unit. A unit is done when its assigned tests
-   are green with zero test-file changes. The last unit closes only when the whole frozen
-   suite is green.
+- Tests show that the need was understood: one behavior each, through a real entry point, with a
+  one-line plain-language description. They do not try to prove that nothing can ever break.
+- No product code before the developer explicitly validates the slice's tests. A partial answer
+  or an open question is not a validation.
+- If a review would exceed its time, split the slice.
+- Nothing of the next slice is written before the current one is validated.
+
+**Triage**, once `contract.bom` is done, written in French, short:
+- **A, business decision**: a question whose answer changes what gets built. New dependencies
+  and new GCP services are always A items. The developer decides.
+- **B, normal**: follows from the contract, tested in its slice.
+- **C, low relevance**: listed, neither built nor tested. A rare case is a C item unless it can
+  cause real harm (duplicate send, data loss, leak, silent stop).
+
+It is presented with the slices and the time estimate (§10).
+
+**`gate.tests`**
+- `test-agent` derives the tests from the contract, never from implementation code. They fail
+  for the right reason.
+- The developer gets the descriptions and the tests together. Any change made to the tests
+  afterwards is shown before asking again.
+- Validated tests are **frozen**: a build agent never edits one, a wrong test is an anomaly
+  raised to the developer.
+- Technical tests (one internal detail) are optional: a build agent may write some for risky
+  logic in its own files. They are neither frozen nor reviewed by the developer.
 
 ## 7. Definition of done
 
 | Type | Done when |
 |---|---|
-| `test` | Suite runs and fails for the documented reasons, with no flakiness over two runs |
-| `build` | Assigned frozen tests are green with zero test-file changes; `pytest` passes |
-| `review` | Severity-rated report written to `.claude/reviews/<feature>.md`. It never edits code and never blocks |
+| `test` | The slice's tests run and fail for the documented reasons, with no flakiness over two runs |
+| `build` | The frozen tests it completes are green, none changed; no test of an earlier slice breaks. The slice is done when all its frozen tests are green and the developer validated its code |
+| `review` | Severity-rated report written to `.claude/reviews/<feature>.md`, with the files the developer should read first. It never edits code and never blocks |
 
 Lint and typecheck are **not configured**: every final report says so. Any check that could
 not be run is stated explicitly, never claimed.
@@ -179,6 +197,8 @@ Sections:
                        cache decision, context job or endpoint),
                        jobs (JobType, payload model, transport, trigger site, idempotency key),
                        Firestore documents (collection, model, document id)
+## Slices              ordered: | slice | what can be checked at its end | depends_on |
+## Estimate            delivery time of the feature and of each slice (§10), date of the estimate
 ## Triage              A / B / C items
 ## Units               | id | owner | produces | files (incl. shared) | depends_on | acceptance | frozen tests |
 ## Decisions           answers to A items, waivers, approved dependencies / GCP services,
@@ -203,3 +223,15 @@ Sections:
 - LLM work belongs to `ai`: api and async never call the LLM client or write a prompt; they
   import the agent module the ai unit produced. Endpoint vs job for an agent, the model tier
   and the result cache are A items of the BOM.
+
+## 10. Delivery time
+
+Delivery time runs from the feature request to its **last commit, then push to production or
+opening of the PR**, all steps, loops and reviews included. It is the time of work needed,
+independent of the developer's availability, given directly as one figure. It is estimated:
+- at step 1, with the BOM, and shown at `gate.triage`;
+- again at each `gate.code`, from the measured times;
+- on demand, with `/estimate` (skill `estimate`, which holds the method).
+
+The orchestrator stamps every step in `.claude/estimates/log.md` as it happens, with the clock,
+never from memory. An estimate is not a commitment, and never a reason to skip a gate.

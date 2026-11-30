@@ -48,7 +48,8 @@ Binding rules, see the skill for details:
 3. Confirm the trigger site exists: if the service you publish from is not built yet, that is
    an api-agent dependency.
 4. Run the assigned frozen tests once to see them fail for the documented reason.
-5. STOP with `status: error` and a precise defect report if: the trigger site is missing; the
+5. STOP with `status: error` and a precise defect report if: the BOM does not record the developer's
+   validation of this slice's tests (`gate.tests`); the trigger site is missing; the
    contract is incomplete (transport, payload, idempotency key); a needed file is not listed
    in the BOM; a `{TO_FILL}` blocks you; a dependency or GCP service is not approved. Never
    stub or guess.
@@ -57,11 +58,13 @@ Binding rules, see the skill for details:
 
 - Strictly inside your scope and the files the BOM lists.
 - In the triggering `services.py`, add only the publish call (and its imports).
-- Never edit a test file.
+- Optional: a few technical tests for risky logic, in the mirror of your own source files.
+- Never edit a frozen test, a fixture, a fake or a factory. Never edit a test file you did not
+  create in this unit.
 
 ## 4. Firewall (before hand-off)
 
-- Assigned frozen tests green with **zero test-file changes**, including duplicate-delivery,
+- Assigned frozen tests green with **zero change to them**, including duplicate-delivery,
   retry and publish tests; then the whole suite (list tests of units not yet built).
 - Skill checklist: idempotency guard, backoff without hand-rolled retry, worker-route status
   codes (503 only on exhausted retries), completion marker, registry entry, no payload values or personal data in logs.

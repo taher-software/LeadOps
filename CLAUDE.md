@@ -121,6 +121,9 @@ git config core.hooksPath .githooks
 
 - Talk to the developer in **French**. Write code, comments, docs, specs and commits in **English**.
 - Every task goes through the Gate of the development factory (Lane B inline, or Lane FACTORY on a `feature/<name>` branch). The protocol, roster and parallelism rules are below; the roster's source of truth is `.claude/factory.config.yaml`.
+- A feature is delivered slice by slice: tests, developer review, implementation, developer review.
+  No product code before the developer explicitly validates the slice's tests.
+- Delivery time is estimated with the BOM and on demand with `/estimate`.
 - Ask before adding new dependencies or GCP services: in Lane FACTORY this happens at `gate.triage`, through the BOM.
 - Never commit or merge unless the developer asks.
 

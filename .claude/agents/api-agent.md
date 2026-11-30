@@ -38,7 +38,8 @@ Binding rules, see the skill for details:
 2. Read the target router folder if it exists, and the code you depend on (`gcp/`,
    `globals/`, `core/config.py`).
 3. Run the assigned frozen tests once to see them fail for the documented reason.
-4. STOP with `status: error` and a precise defect report if: the contract is missing or
+4. STOP with `status: error` and a precise defect report if: the BOM does not record the developer's
+   validation of this slice's tests (`gate.tests`); the contract is missing or
    contradicts the code; a needed upstream artifact is absent; a needed file is not listed in
    the BOM; a `{TO_FILL}` in the skill blocks you; a dependency or GCP service is needed but
    not approved. Never stub or guess.
@@ -48,11 +49,13 @@ Binding rules, see the skill for details:
 - Strictly inside your scope and the files the BOM lists.
 - Leave the publish seam for async-agent (a service function ending where the job starts);
   never publish or run a job yourself.
-- Never edit a test file.
+- Optional: a few technical tests for risky logic, in the mirror of your own source files.
+- Never edit a frozen test, a fixture, a fake or a factory. Never edit a test file you did not
+  create in this unit.
 
 ## 4. Firewall (before hand-off)
 
-- Assigned frozen tests green with **zero test-file changes**:
+- Assigned frozen tests green with **zero change to them**:
   `cd backend && .venv/bin/python -m pytest -q <assigned tests>`, then the whole suite to catch
   regressions (tests assigned to units not yet built may still fail: list them).
 - Skill checklist: envelope, file placement, raised codes listed in `responses`, docs,

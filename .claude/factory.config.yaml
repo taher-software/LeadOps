@@ -26,10 +26,15 @@ components:
   backend:
     path: backend/
     test_first: true
+    review_minutes:             # developer time per slice; a slice that exceeds it is split
+      tests: 20
+      code: 60
     checks:
       test: cd backend && .venv/bin/python -m pytest -q
       lint: none
       typecheck: none
+    technical_tests: optional   # a build unit may add some for its risky logic, in backend/tests/<mirror of src/app>/;
+                                # never in tests/acceptance/, tests/conftest.py, fakes or factories
     shared_files:              # any build role may edit these when its unit needs it;
       - backend/src/app/core/**                # the BOM declares every shared file a unit touches
       - backend/src/app/globals/**             # (except globals/enum/job_type.py, owned by async)
@@ -85,13 +90,14 @@ components:
         agent: review-agent
         skill: review
         model: opus
-        mode: cross-cutting      # one pass per feature, after every build unit is done
+        mode: cross-cutting      # one pass per slice, before gate.code
         writes:
           - .claude/reviews/**
 
 orchestrator_writes:            # the main thread's own scope (see ORCHESTRATOR.md, Rules)
   - backend/src/app/main.py     # FastAPI app and its include_router lines
   - Cloud Tasks settings in backend/src/app/core/config.py and backend/.env.example
+  - .claude/estimates/**        # time log
   - README.md and optional backend/docs/features/<feature>.md
 
 docs:
@@ -100,4 +106,7 @@ docs:
   in_code: built by api and async            # OpenAPI metadata, Field descriptions, Google docstrings
 
 delivery:
+  unit: slice                                # tests -> review -> implementation -> review
+  done: last commit, then push to production or opening of the PR
+  estimate: estimate skill (/estimate), at step 1 and on demand
   integration: none                          # no integration node, no gate.delivery
