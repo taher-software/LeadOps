@@ -3,7 +3,7 @@ LeadOps API: the FastAPI application and its startup / shutdown logic.
 
 Run locally from `backend/` (settings are read from the environment or `backend/.env`):
 
-    .venv/bin/uvicorn src.app.main:app --reload
+    .venv/bin/uvicorn app.main:app --app-dir src --reload
 
 Startup configures JSON logging and loads the settings, so the process refuses
 to start when a required environment variable is missing instead of failing on
@@ -17,10 +17,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from src.app.core.config import get_settings
-from src.app.core.logging import configure_logging
-from src.app.gcp import get_async_pubsub_client, get_pubsub_client
-from src.app.routers.health import router as health_router
+from .core.config import get_settings
+from .core.logging import configure_logging
+from .gcp import get_async_pubsub_client, get_pubsub_client
+from .routers.health import router as health_router
+from .routers.leads import router as leads_router
 
 logger = logging.getLogger(__name__)
 
@@ -69,3 +70,4 @@ app = FastAPI(
 )
 
 app.include_router(health_router)
+app.include_router(leads_router)

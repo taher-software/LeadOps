@@ -27,6 +27,8 @@ replace through `app.dependency_overrides`. Call `<getter>.cache_clear()` to
 drop the cached instance (e.g. between tests that each run their own event
 loop, since an async client stays tied to the loop it first ran on).
 
+`AlreadyExists` is the error of a create whose document id is taken; import it from here.
+
 The Pub/Sub getters read the project and topic from settings
 (`GOOGLE_CLOUD_PROJECT`, `PUBSUB_JOBS_TOPIC`). At shutdown, call `.close()`
 on any Pub/Sub client that was created, to flush queued messages.
@@ -51,6 +53,8 @@ settings, and raise a `RuntimeError` naming any that is missing. Uploads go to
 
 from functools import lru_cache
 
+from google.api_core.exceptions import AlreadyExists
+
 from ..core.config import get_settings
 from .cloud_tasks import CloudTasksClient
 from .drive import DriveClient
@@ -58,6 +62,7 @@ from .firestore import FirestoreClient
 from .pub_sub import PubSubClient
 
 __all__ = [
+    "AlreadyExists",
     "CloudTasksClient",
     "DriveClient",
     "FirestoreClient",

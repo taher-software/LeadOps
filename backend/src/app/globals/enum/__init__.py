@@ -1,4 +1,5 @@
+from .collection import Collection
 from .job_type import JobType
 from .status import Status
 
-__all__ = ["JobType", "Status"]
+__all__ = ["Collection", "JobType", "Status"]
