@@ -21,7 +21,8 @@ to Pub/Sub (or calls an endpoint that publishes); it never calls a handler.
 | Path | Holds |
 |---|---|
 | `globals/enum/job_type.py` | `JobType(StrEnum)`: one snake_case value per job. Never rename or remove a value that may still be in flight |
-| `routers/handler/modelsIn.py` | `JobMessage {job_id, job_type, created_at, payload}` (exists) and the Pub/Sub push envelope model |
+| `globals/job_message.py` | `JobMessage {job_id, job_type, created_at, payload}` (exists), imported by services, handlers and worker routes |
+| `routers/handler/modelsIn.py` | the Pub/Sub push envelope model |
 | `routers/handler/__init__.py` | the two worker routes |
 | `async_jobs/__init__.py` | the registry: a plain `dict[JobType, Handler]` |
 | `async_jobs/<job>.py` | one handler per job, in its own file |
@@ -29,8 +30,7 @@ to Pub/Sub (or calls an endpoint that publishes); it never calls a handler.
 | `async_jobs/payloads/<job>.py` | the job's Pydantic payload model, importable by the publishing service without importing the handler |
 | `gcp/cloud_tasks.py` | Cloud Tasks wrapper (**does not exist yet**; see below) |
 
-None of these files exist yet except `job_type.py` and `modelsIn.py`. The first unit that needs
-one creates it and declares it in the BOM.
+The first unit that needs a missing file creates it and declares it in the BOM.
 
 ## Choosing the transport
 

@@ -31,6 +31,6 @@ typecheck: none).
 
 - Exists: `gcp/firestore.py`, `gcp/pub_sub.py`, cached getters in `gcp/__init__.py`,
   `core/config.py`, `globals/response.py` (`ApiResponse`), `globals/error.py` (`Error`),
-  `globals/enum/` (`JobType` empty, `Status`), `routers/handler/modelsIn.py` (`JobMessage`).
+  `globals/enum/` (`JobType` empty, `Status`), `globals/job_message.py` (`JobMessage`).
 - Missing: FastAPI app, any router, any handler, worker routes, Cloud Tasks wrapper, `llm/` client,
   collections module, tests and their dependencies (pytest is not installed yet).
