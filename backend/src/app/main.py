@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from .core.config import get_settings
 from .core.logging import configure_logging
 from .gcp import get_async_pubsub_client, get_pubsub_client
+from .routers.handler import router as handler_router
 from .routers.health import router as health_router
 from .routers.leads import router as leads_router
 
@@ -71,3 +72,4 @@ app = FastAPI(
 
 app.include_router(health_router)
 app.include_router(leads_router)
+app.include_router(handler_router)

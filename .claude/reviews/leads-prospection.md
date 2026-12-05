@@ -128,3 +128,184 @@ Suggestion: have the slice 2 handler treat a missing document as a functional fa
 - The red run of the frozen tests, not available to this review.
 
 Nothing was blocked, no code was modified.
+
+---
+
+# Slice 2a, receive: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted working tree against `dee9ec5`,
+`backend/src` and `requirements.txt`, untracked files included. Units: async.drive_error,
+async.receive, orchestrator.mount_handler.
+Run: `python -m pytest`, 21 passed, twice. Both acceptance files match their frozen hashes. The
+points below were run from a throwaway copy of `backend/`, on the suite's fakes.
+
+## Read first
+
+1. [prospect_leads.py:116-137](../../backend/src/app/async_jobs/prospect_leads.py#L116-L137): the
+   CSV reading. A badly quoted file is accepted with lost rows (findings 1 and 2).
+2. [prospect_leads.py:66-93](../../backend/src/app/async_jobs/prospect_leads.py#L66-L93): what is
+   ignored, refused, retried, and in which order. 2b adds the sending here.
+3. [prospect_leads.py:140-160](../../backend/src/app/async_jobs/prospect_leads.py#L140-L160): the
+   two writes. `failed` is written without re-reading the status (finding 5).
+4. [prospect_leads.py:163-169](../../backend/src/app/async_jobs/prospect_leads.py#L163-L169): the
+   reason of a refusal is returned to the broker, and recorded nowhere (finding 3).
+5. [handler/services.py:14-41](../../backend/src/app/routers/handler/services.py#L14-L41): what
+   gets 200 or 503.
+
+The models, enum, registry, `main.py` and `gcp/__init__.py` are declarative; a skim is enough.
+
+## Points no frozen test covers, as run
+
+"Mutated" = I broke it in the copy and all 21 tests stayed green.
+
+| Point | Observed |
+|---|---|
+| completed file (mutated) | 200 `{file_id}`, 0 download, no document changed or created |
+| non-UTF-8, Latin-1 and UTF-16 (mutated) | 200 `FunctionalJobError`, file `failed` |
+| semicolon (mutated) | 200 `FunctionalJobError`, "Missing column(s): email, denomination. Provide a comma separated CSV file" |
+| 403 quota | file `failed`, 1 job attempt. For `userRateLimitExceeded` the Google SDK itself makes 4 requests inside that attempt; for `downloadQuotaExceeded`, 1 |
+| CSV data in logs, answers, tracebacks (mutated: rows logged) | a marker placed in 12 CSV variants (refused and accepted) never appears, every logger open at level 1; same with a failing `failed` write, tracebacks logged |
+| error type and message (mutated) | `FunctionalJobError` and a fixed text for every refusal |
+| redelivered or ignored | `data {file_id}` only |
+| `failed` write fails | 3 attempts, 503, file still `running` |
+| marker write fails | 3 attempts, 503 |
+| simultaneous duplicate (mutated) | both 200 with the count, 2 downloads, one marker |
+| fields changed by `failed` | `status` and `updated_at` only |
+| unreadable bodies, both routes | 17 bodies, each sent three ways, plus broken base64 and envelopes: every unreadable one gets 200; an empty `job_id` gets 503 (finding 10) |
+| importing the leads service | loads `async_jobs` and `payloads` only: no handler, no registry |
+| empty file (Drive answers 416) | 200 `FunctionalJobError` |
+| routes in the OpenAPI schema | absent |
+
+## Severity counts
+
+**0 blocking, 5 warning, 6 info. Score: 79/100.**
+
+## Findings
+
+### 1. A stray or unclosed quote swallows rows silently
+Location: `backend/src/app/async_jobs/prospect_leads.py:123`
+Severity: warning. **Wrong count now; real harm from 2b (leak, leads lost).**
+Description: the csv parser is not strict. With `"Alpha,a@a` then `Beta,b@b` and `"Gamma,c@c`, the
+job answers success with 1 lead, whose `denomination` is `Alpha,a@a\nBeta,b@b\nGamma` and whose
+email is `c@c`. An unclosed quote alone gives 1 lead out of 3, holding the rest of the file. From
+2b, an email using `denomination` would send other leads' data to Gamma, and Alpha and Beta get
+nothing. No error is raised unless a field exceeds 131072 characters.
+Suggestion: `csv.DictReader(..., strict=True)`. Run in the copy: both files become
+`FunctionalJobError`, `""` escapes, inner quotes and multi-line cells still parse, 21 tests green.
+Behavior change: `"Alpha" x,a@a`, accepted today, is refused too.
+
+### 2. Rows with too many or too few cells, and duplicate columns, are accepted
+Location: `backend/src/app/async_jobs/prospect_leads.py:125`
+Severity: warning. **No harm now; real harm in a later slice (2b).**
+Description: an unquoted comma shifts the row: `Alpha,Sarl,a@a` under `denomination,email` gives
+email `Sarl`, and `a@a` is dropped. A short row reads its missing cells as null. With `email` twice in
+the header, the last one wins. `strict=True` does not catch these.
+Suggestion: decide in the 2b contract. Proposed: refuse the file when a row has a non-empty cell
+beyond the header (`row.get(None)`) or when an expected column appears twice; keep short rows.
+Refusing after the header check costs one test per rule.
+
+### 3. The reason of a refusal is never visible
+Location: `backend/src/app/async_jobs/prospect_leads.py:163-165`
+Severity: warning. **Real inconvenience now.**
+Description: the "clear message" exists only in the answer, and Pub/Sub discards it. The log says
+`Job failed, no retry`, `error_type: FunctionalJobError`, with no reason and no file id; `raw_leads`
+stores none. For a Drive refusal the DriveClient log gives the cause. For a missing column or a wrong
+encoding, nobody can learn why the file is `failed`. It also makes choices (b) and (f) harmless only
+on paper: their messages are read by no one.
+Suggestion: add `"reason": message` to the log fields of `_failed`; these texts are constants with
+column names only, so no CSV data.
+
+### 4. One delivery can last longer than the broker waits
+Location: `backend/src/app/async_jobs/prospect_leads.py:66-68`, `gcp/drive.py:53`
+Severity: warning. **Harmless now; matters in a later slice (2b, 4).**
+Description: two retry layers multiply. With Drive timing out, one delivery made 12 HTTP requests
+(3 job attempts x 4 of the SDK, measured), each allowed 60 s: up to 12 min plus waits. Documented
+limits: 10 min for a Pub/Sub acknowledgement, 5 min for a default Cloud Run request. Past them the message is
+redelivered while the first run may continue; two runs of one job then overlap, and the marker does
+not prevent it (simultaneous duplicate above: both run).
+Suggestion: no change for 2a. In the slice 4 contract, size the lease for the longest run; if needed
+bound the job with `max_time`, or let its download use no SDK retry.
+
+### 5. An old message acts on a relaunched file
+Location: `backend/src/app/async_jobs/prospect_leads.py:87-89,140-149`
+Severity: warning. **Harmless now; matters in a later slice (4).** Covers choice (j).
+Description: two cases, both run. (1) J1 fails, the file is relaunched (J2), J1 is redelivered: it
+runs, since a failure leaves no marker and the file is `running` again. (2) Two deliveries of J1
+overlap, one fails the file, it is relaunched, then the slower one writes `failed` over J2's
+`running`: J2 is then ignored. Today the user just relaunches. From slice 4, `failed` could be
+written over a file being sent.
+Suggestion: no change for 2a. A failed marker would fix (1) only. Slice 4: write `failed` under the
+lease after re-reading the status, and add an acceptance test for (2). For (1), the slice 3 claims
+and the slice 4 daily cap prevent the harm, if both are enforced per file and not per job.
+
+### 6. Column names: exact match
+Location: `backend/src/app/async_jobs/prospect_leads.py:132`
+Severity: info. **Cosmetic for required columns; small loss in a later slice for the others.** Choice (b).
+Description: `denomination, email` (space) and `Email` are refused: safe, but "Missing column(s):
+email" is puzzling for a column the user sees. An optional `Responsable` is silently read as null
+and would be lost from the track file.
+Suggestion: keep it, or normalize with `strip().lower()`; state the choice in the contract.
+
+### 7. A row of only commas is a lead
+Location: `backend/src/app/async_jobs/prospect_leads.py:125`
+Severity: info. **No harm now; cost in a later slice (4, 5).** Choice (c).
+Description: `,` rows, typical at the end of spreadsheet exports, are counted; blank lines are not.
+Later they use the 50 rows of a day, and slice 5 would pay an AI search for nothing.
+Suggestion: decide in 2b: a row with no value in any expected field is skipped, or recorded without
+search. Do not change the numbering after slice 4: `index` depends on it.
+
+### 8. A header-only file stays running
+Location: `backend/src/app/async_jobs/prospect_leads.py:91-93`
+Severity: info. **No harm now; to settle in a later slice (2b or 4).** Choice (d).
+Description: success with 0 leads, then a relaunch gets 409 (run). Consistent with the contract.
+Suggestion: state in the contract that "no row left" sets `completed`, 0 leads included.
+
+### 9. A refused download is logged as ERROR with a traceback
+Location: `backend/src/app/gcp/drive.py:256`
+Severity: info. **Cosmetic.** Choice (k).
+Description: a user mistake (404, 403) gives one ERROR with a traceback, after SDK warnings. Content:
+file id, request URL, Google's reason and message. No token, no CSV content. Error Reporting will
+list each refused file as an incident. Simultaneous duplicates likewise give one ERROR for the
+expected `AlreadyExists`, from the existing Firestore wrapper.
+Suggestion: optional: log 403 and 404 as WARNING without `exc_info`.
+
+### 10. `job_id` not validated: 503 instead of 200
+Location: `backend/src/app/globals/job_message.py:28`
+Severity: info. **Cosmetic: only a hand-made message can trigger it.**
+Description: `job_id: ""` gets 503 and is redelivered until it expires (run). `a/b` passes on the
+fake, but the real SDK raises `ValueError` for it (run, no network), so it would be 503 as well.
+Suggestion: `Field(min_length=1, pattern=r"^[A-Za-z0-9_-]+$")`; it then becomes `InvalidJobMessage`.
+
+### 11. Status update written twice
+Location: `backend/src/app/async_jobs/prospect_leads.py:140-149`, `routers/leads/services.py:59-69`
+Severity: info. **Cosmetic now.** Choice (h).
+Description: same update in both files, one through `model_validate`, the other through
+`model_copy`, which skips validation (harmless here, both values are typed). Slice 4 adds fields and
+the lease to this write, which is when two copies can diverge.
+Suggestion: share one function when slice 4 touches it, not now.
+
+## Choices judged without finding
+
+- (a) Invalid payload, 200 `ValidationError`: right, retrying is useless; the answer holds no input.
+- (e) Findings 1 and 2.
+- (f) One message for all Drive refusals: acceptable and it does not expose which case applies; the
+  DriveClient log does. Useful to the user only once finding 3 is settled.
+- (g) `logger=None`: right, the default backoff log prints the error's message. Intermediate failures
+  are still logged by the wrappers; an error outside them (damaged document, bug) is reduced to its
+  type after 3 attempts, without a traceback.
+- (i) Nine fields parsed though only counted: 2b uses them, no harm.
+- Broad `Exception` in the backoff decorator: the contract makes every non-functional error transient.
+
+Also checked: relative imports, SDK imports inside `gcp/` only, collection names from the enum,
+payload of ids only, models on write and read, backoff 2.2.1 approved and installed, no new setting
+needed, in-code docs match the behavior apart from finding 1 ("not a valid CSV" is not always refused).
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- No real Drive, Firestore, Pub/Sub or Cloud Run, and no emulator: the broker limits of finding 4 and
+  a true concurrent write come from documentation and reading. Simultaneous deliveries were run with asyncio on
+  the fakes, in one process.
+- The red run of the frozen tests, not available to this review. Acceptance tests not reviewed.
+
+Nothing was blocked, no code was modified.

@@ -1,9 +1,12 @@
 """Shared fixtures: settings, fake Firestore and Pub/Sub, no network, HTTP client of the app."""
 
 import socket
+import time
+from asyncio import base_events, futures
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+import google_auth_httplib2
 import httpx
 import pytest
 from google.cloud import firestore, pubsub_v1
@@ -12,6 +15,7 @@ from app import gcp
 from app.core.config import Settings, get_settings
 from app.main import app
 from tests.fakes import FakeClient, FakeFirestore, PublishSpy
+from tests.fakes import FakeDrive
 
 
 @pytest.fixture(autouse=True)
@@ -23,10 +27,15 @@ def settings_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         gcp.get_async_firestore_client,
         gcp.get_pubsub_client,
         gcp.get_async_pubsub_client,
+        gcp.get_drive_client,
+        gcp.get_async_drive_client,
     ]
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
     monkeypatch.setenv("PUBSUB_JOBS_TOPIC", "jobs")
+    monkeypatch.setenv("DRIVE_CLIENT_ID", "drive-client")
+    monkeypatch.setenv("DRIVE_CLIENT_SECRET", "drive-secret")
+    monkeypatch.setenv("DRIVE_REFRESH_TOKEN", "drive-token")
     for getter in caches:
         getter.cache_clear()
     yield
@@ -61,6 +70,30 @@ def publish_spy(monkeypatch: pytest.MonkeyPatch) -> PublishSpy:
 
     monkeypatch.setattr(pubsub_v1, "PublisherClient", FakePublisher)
     return spy
+
+
+@pytest.fixture(autouse=True)
+def drive(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
+    """Faked below the real Google SDK, which builds the requests and raises its own errors."""
+    fake = FakeDrive()
+    monkeypatch.setattr(google_auth_httplib2, "AuthorizedHttp", fake.connect)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retry waits last zero second. Set in the event loop, so any import of the sleep is covered.
+
+    Only the timer of `asyncio.sleep` is shortened: timeouts keep their real duration.
+    """
+    call_later = base_events.BaseEventLoop.call_later
+
+    def at_once(loop: Any, delay: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        is_sleep = callback is futures._set_result_unless_cancelled
+        return call_later(loop, 0 if is_sleep else delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(base_events.BaseEventLoop, "call_later", at_once)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
 
 
 @pytest.fixture

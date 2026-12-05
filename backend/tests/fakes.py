@@ -4,8 +4,10 @@ import copy
 import json
 from concurrent.futures import Future
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from google.api_core import exceptions
+from httplib2 import Response
 
 
 class FakeFirestore:
@@ -106,3 +108,57 @@ class PublishSpy:
     @staticmethod
     def topic_path(project: str, topic: str) -> str:
         return f"projects/{project}/topics/{topic}"
+
+
+class FakeDrive:
+    """Files of the Drive account. `down`: every call fails; `downloads`: downloads started.
+
+    The retries made by the SDK inside one download are not counted as downloads.
+    """
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.google_sheets: set[str] = set()
+        self.no_rights: set[str] = set()
+        self.down = False
+        self.downloads = 0
+
+    def connect(self, credentials: Any, http: Any = None) -> "FakeDriveConnection":
+        return FakeDriveConnection(self)
+
+    def answer(self, file_id: str) -> tuple[Response, bytes]:
+        if self.down:
+            return self._error(503, "backendError", "Service unavailable.")
+        if file_id in self.google_sheets:
+            message = "Only files with binary content can be downloaded."
+            return self._error(403, "fileNotDownloadable", message)
+        if file_id in self.no_rights:
+            message = "The user does not have sufficient permissions for this file."
+            return self._error(403, "insufficientFilePermissions", message)
+        if file_id not in self.files:
+            return self._error(404, "notFound", f"File not found: {file_id}.")
+        content = self.files[file_id]
+        return Response({"status": "200", "content-length": str(len(content))}), content
+
+    @staticmethod
+    def _error(code: int, reason: str, message: str) -> tuple[Response, bytes]:
+        detail = {"domain": "global", "reason": reason, "message": message}
+        body = {"error": {"code": code, "message": message, "errors": [detail]}}
+        headers = {"status": str(code), "content-type": "application/json"}
+        return Response(headers), json.dumps(body).encode()
+
+
+class FakeDriveConnection:
+    """One HTTP connection of the SDK: `DriveClient` opens a new one for each download."""
+
+    def __init__(self, drive: FakeDrive) -> None:
+        self._drive, self._used = drive, False
+
+    def request(self, uri: str, method: str = "GET", **kwargs: Any) -> tuple[Response, bytes]:
+        url = urlsplit(uri)
+        if method != "GET" or parse_qs(url.query).get("alt") != ["media"]:
+            raise AssertionError(f"unexpected Drive call: {method} {uri}")
+        if not self._used:
+            self._used = True
+            self._drive.downloads += 1
+        return self._drive.answer(url.path.rsplit("/", 1)[-1])

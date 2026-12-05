@@ -56,6 +56,16 @@ _RESUMABLE_THRESHOLD = 5 * 1024 * 1024
 _CHUNK_SIZE = 10 * 1024 * 1024
 
 
+class DriveFileError(Exception):
+    """
+    A file cannot be downloaded: unknown or not visible (404), or refused (any
+    403: missing rights, quota, Google Docs or Sheets file).
+
+    The message holds the status code and the file ID only. The Drive error is
+    the `__cause__`.
+    """
+
+
 class DriveClient:
     """
     Thin wrapper around the Drive v3 API for uploading and downloading files.
@@ -71,10 +81,11 @@ class DriveClient:
     and tests can pass a fake service. Each call gets its own HTTP connection,
     because the SDK's transport is not thread-safe.
 
-    Errors are logged and re-raised unchanged: `HttpError` for any Drive error
-    (404 if the file or folder doesn't exist or isn't visible to the user, 403
-    for a missing permission or for a Google Docs file, which has no binary
-    content to download), `RefreshError` if Google rejects the refresh token.
+    Errors are logged, then raised: `DriveFileError` for a download answered
+    404 (the file doesn't exist or isn't visible to the user) or 403 (missing
+    permission, quota, or a Google Docs file, which has no binary content to
+    download), and unchanged otherwise: `HttpError` for any other Drive error,
+    `RefreshError` if Google rejects the refresh token.
     Invalid arguments raise `ValueError`.
     """
 
@@ -195,7 +206,8 @@ class DriveClient:
 
         Raises:
             ValueError: If `file_id` is empty
-            HttpError: If Drive refuses the download (e.g. 404 unknown file)
+            DriveFileError: If Drive answers 404 (unknown file) or 403 (refused)
+            HttpError: For any other Drive error
             RefreshError: If the refresh token is rejected
         """
         if not file_id or not isinstance(file_id, str):
@@ -242,6 +254,8 @@ class DriveClient:
                 _, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
         except Exception as e:
             self._log_failure(e, "downloading file", file_id)
+            if isinstance(e, HttpError) and e.status_code in (403, 404):
+                raise DriveFileError(f"Drive error {e.status_code} while downloading file {file_id}") from e
             raise
         content = buffer.getvalue()
         logger.info("Downloaded Drive file %s (%d bytes)", file_id, len(content))

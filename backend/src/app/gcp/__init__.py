@@ -49,6 +49,7 @@ The Drive getters act as one Google user (not a service account) through the
 optional `DRIVE_CLIENT_ID`, `DRIVE_CLIENT_SECRET` and `DRIVE_REFRESH_TOKEN`
 settings, and raise a `RuntimeError` naming any that is missing. Uploads go to
 `DRIVE_FOLDER_ID` when set, otherwise to the root of the user's My Drive.
+`DriveFileError` is the error of a download answered 404 or 403.
 """
 
 from functools import lru_cache
@@ -57,7 +58,7 @@ from google.api_core.exceptions import AlreadyExists
 
 from ..core.config import get_settings
 from .cloud_tasks import CloudTasksClient
-from .drive import DriveClient
+from .drive import DriveClient, DriveFileError
 from .firestore import FirestoreClient
 from .pub_sub import PubSubClient
 
@@ -65,6 +66,7 @@ __all__ = [
     "AlreadyExists",
     "CloudTasksClient",
     "DriveClient",
+    "DriveFileError",
     "FirestoreClient",
     "PubSubClient",
     "get_async_cloud_tasks_client",

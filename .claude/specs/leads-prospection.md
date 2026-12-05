@@ -14,8 +14,9 @@ the same address twice.
 | slice | what can be checked at its end | depends_on |
 |---|---|---|
 | 1 launch | POST publishes one job; a second call for the same file gets 409 | - |
-| 2 send | the job reads the CSV and emails at most 50 leads | 1 |
-| 3 track | the track file is on Drive; an address never gets two emails | 2 |
+| 2a receive | a message reaches the worker route, the job runs and reads the CSV; a bad message or file is refused | 1 |
+| 2b send | the first 50 leads get the Azibodin email; refusals, bad configuration and outages are handled | 2a |
+| 3 track | the track file is on Drive; an address never gets two emails | 2b |
 | 4 continue | next working day, one job at a time, resume after a failure, relaunch rules | 3 |
 | 5 find email | the AI finds the missing addresses | 4 |
 
@@ -27,6 +28,11 @@ No real sending before the end of slice 4.
 and GCP setup.
 
 2026-12-01, at gate.code of slice 1: about 12 h (agents: 4.5 h, developer reviews: 7.5 h).
+
+2026-12-01, slice 2 split into 2a and 2b: about 13.5 h (agents: 5.5 h, developer reviews: 8 h).
+
+2026-12-01, at gate.code of slice 2a (before its corrections): about 11.5 h (agents: 4 h,
+developer reviews: 7.5 h).
 
 ## Contract, slice 1
 
@@ -80,8 +86,16 @@ Kept from the first attempt, applied in the slice they concern:
 - One job at a time: an expiring Firestore lease; a busy job is answered 503 and redelivered.
 - Track file checked before each send; claims in Firestore, cleaned after a successful upload; an
   unresolved send of 23 h or more is never sent again. No second download of the track file.
-- A source CSV with a `sent`, `interested` or `validated` column, or an unknown file, fails for
-  good. Sender configuration errors stop the batch, recognised by name in 400 as in 422.
+- The source CSV provides only the expected fields; any other column, `sent` included, is ignored.
+  `track_prospection.csv` is the only source of truth for `sent`, `interested`, `validated`
+  (developer, 2026-12-01; replaces the former refusal of those columns). Expected: ident,
+  denomination, activite, telephone, gouvernorat, responsable, email, telephone_detail, url.
+  Only `email` and `denomination` are required columns.
+- The track file always has every expected field plus the three tracking columns, with empty
+  values for the missing ones, as Notion asks. Confirmed by the developer ("je
+  garde ma règle", 2026-12-01): a column outside the list never appears in the track file, even
+  though Notion says "all the columns of the source file".
+- An unknown file fails for good. Sender configuration errors stop the batch, recognised by name in 400 as in 422.
 - AI address kept only if the exact address is on its source page; AI temporary data cleared at
   each successful end. No connection pinning to the checked IP.
 - Lead answers are out of scope. Relative imports; `uvicorn app.main:app --app-dir src`.
@@ -118,3 +132,96 @@ For the slice 2 contract: the registry must not live in `async_jobs/__init__.py`
 `async_jobs.payloads` would load the handlers); an unknown job_type must get 200, so the worker
 route cannot type its body as `JobMessage` directly. Simultaneous first launch
 (`AlreadyExists` -> 409) is built and not covered by a test.
+
+# Slice 2a, receive
+
+## Contract, slice 2a
+
+Worker routes, hidden from the OpenAPI schema: `POST /pubsub_job` (push envelope, base64 JSON
+`JobMessage`) and `POST /cloud_task` (flat `JobMessage`). Both run the handler registered for the
+`job_type` and answer its `ApiResponse`:
+
+| Outcome | HTTP | Body |
+|---|---|---|
+| success | 200 | `data` of the handler |
+| message unreadable or unknown job_type | 200 | failed, `InvalidJobMessage` |
+| functional failure | 200 | failed, type of the error |
+| transient failure, 3 attempts exhausted | 503 | failed, `RetryExhausted` |
+
+Handler `prospect_leads`, payload `{file_id}`, idempotency key `job_id`:
+1. `job_runs/{job_id}` is done: success, nothing redone.
+2. `raw_leads/{file_id}` is not `running`: success, nothing read or written [A1].
+3. Downloads the CSV from Drive and reads it: UTF-8 (BOM accepted), comma separated [A2], header
+   row with at least the `email` and `denomination` columns (a missing column blocks the file; an
+   empty email value in a row does not, see slice 5); the other expected fields are
+   optional and read as null when missing; any other column is ignored. Row 1 is the first data
+   row.
+4. Stores the completion marker `job_runs/{job_id}` and answers `data {file_id, leads}`, `leads`
+   being the number of data rows. Nothing is sent in this slice.
+
+Functional failures: file unknown on Drive (404); any refusal of Drive (403): rights, quota, or a
+file that is not a downloadable CSV (a Google Sheet) [A3] (developer, 2026-12-01: a 403 is never
+retried by the job); not UTF-8; no `email` or no `denomination` column.
+They set `raw_leads/{file_id}` to `failed` (and `updated_at`, the rest kept), so that the file can
+be corrected and launched again. Any other Drive or Firestore error is transient: 3 attempts,
+then 503, the file stays `running` and the message is redelivered.
+
+Nothing from the CSV is logged or returned, except the number of rows.
+
+Documents: `JobRun {job_type, status, created_at, updated_at}`, id `job_id`.
+`DriveClient.download` raises `DriveFileError` (exported by `app.gcp`) for a 404 or a 403; other
+errors are unchanged. An error type `FunctionalJobError` is answered for every refused file, with a
+clear message. A redelivered or ignored message answers `data {file_id}`. A failed write of the
+`failed` status is transient.
+Registry: `async_jobs/registry.py`, imported only by the worker routes' service.
+2b extends this handler before its first release: the "never edit a handler" rule applies after.
+
+## Triage, slice 2a
+
+A (answered by the developer, 2026-12-01: the three proposals are accepted):
+- **A1** a message arrives for a file that is not running (`failed`, e.g. a publish timeout whose
+  message was in fact delivered; or `completed`). Proposed: ignored, answered as a success.
+- **A2** separator. Proposed: comma only; a semicolon file has no `email` column, so it fails.
+- **A3** Google Sheet. Proposed: refused, with an error asking for a CSV file.
+
+B: message launched by the endpoint reaches the handler and the CSV is counted (Pub/Sub); same
+through Cloud Tasks; redelivered message reads nothing again; unreadable message; unknown Drive
+file; Google Sheet; Drive refusing access (403 rights) without retry; `email` column missing;
+`denomination` column missing; unexpected columns (`sent` = yes included) ignored;
+Drive outage -> 503 and file still running;
+file not running.
+
+C (neither built nor tested): `raw_leads` document missing or damaged; unknown job_type beyond the
+unreadable message case; files over 10 MB; CSV edited during the job; outage longer than every
+redelivery (F1, slice 4); authentication of the worker routes (Cloud Run IAM, outside the code).
+
+## Units, slice 2a
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| gate.triage 2a | HUMAN | - | - | A1 to A3 answered: done |
+| test.receive | test | tests/acceptance/test_leads_prospection_receive.py, conftest.py and fakes.py (extended only) | gate.triage 2a gates | red for the right reason, twice |
+| gate.tests 2a | HUMAN | - | test.receive needs | explicit validation |
+| async.drive_error | async | gcp/drive.py, gcp/__init__.py | gate.tests 2a gates | DriveFileError raised and exported |
+| async.receive | async | routers/handler/**, async_jobs/registry.py, async_jobs/prospect_leads.py, globals/error.py (FunctionalJobError), globals/job_run.py, globals/enum/collection.py (JOB_RUNS), requirements.txt (backoff 2.2.1, approved) | async.drive_error needs | slice tests green after the mount |
+| orchestrator.mount_handler | orchestrator | main.py (include_router) | async.receive needs | app starts |
+| review.crosscut 2a | review | .claude/reviews/leads-prospection.md | build units observes | report written |
+| gate.code 2a | HUMAN | - | - | explicit validation |
+
+gate.triage (2a): **open** (2026-12-01T12:57:25+01:00). gate.tests (2a): **open**. The 12 tests
+and the three details were validated by the developer on 2026-12-01T14:59:34+01:00 ("ok pour les tests,
+implémente"). Frozen sha256 of test_leads_prospection_receive.py:
+89a5a80bf99749fe9ec1be659a66faacacb57c866dda8e4aa2c466d8ad9d3140
+
+Built, 21 tests green. gate.code (2a): **open**. Code validated by the developer on
+2026-12-01T20:23:32+01:00 ("2a validé"). Slice 2a is done.
+
+Decisions of the developer at gate.code 2a:
+- Review findings 1 (stray quote swallows rows) and 3 (reason of a refusal not logged): corrections
+  proposed, declined ("les corrections ne sont pas nécessaire"). Not built.
+- The lease (one job at a time, all files) stays in slice 4.
+
+To settle in the next contracts: findings 2 and 7 in 2b; findings 4, 5 and 8 in slice 4.
+Slice 4 lease: taken first, then `job_runs/{job_id}` is read under it, so that two simultaneous
+deliveries of one message run the job once. Busy: 503. It expires, so a crash never blocks the jobs.
+Until then, simultaneous deliveries both run the handler.
