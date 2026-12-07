@@ -4,8 +4,10 @@ google-api-python-client==2.202.0
 google-cloud-firestore==2.34.1
 google-cloud-pubsub==2.44.0
 google-cloud-tasks==2.26.0
+itsdangerous==2.2.0
 pydantic-settings==2.16.3
 pydantic==2.14.4
+resend==2.56.2
 uvicorn[standard]==0.54.0
 
 # Tests

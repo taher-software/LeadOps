@@ -73,8 +73,11 @@ async def test_published_message_is_received_and_leads_are_counted(
     response = await deliver(client, job)
 
     assert response.status_code == 200
-    assert response.json() == {"status": "success", "data": {"file_id": FILE_ID, "leads": 2}}
-    assert fake_db.get(DOCUMENT)["status"] == "running"
+    assert response.json() == {
+        "status": "success",
+        "data": {"file_id": FILE_ID, "sent": 2, "not_sent": 0},
+    }
+    assert fake_db.get(DOCUMENT)["status"] == "completed"
 
 
 async def test_message_from_cloud_tasks_gets_the_same_answer(
@@ -86,7 +89,10 @@ async def test_message_from_cloud_tasks_gets_the_same_answer(
     response = await client.post("/cloud_task", json=job)
 
     assert response.status_code == 200
-    assert response.json() == {"status": "success", "data": {"file_id": FILE_ID, "leads": 2}}
+    assert response.json() == {
+        "status": "success",
+        "data": {"file_id": FILE_ID, "sent": 2, "not_sent": 0},
+    }
 
 
 async def test_redelivered_message_reads_the_file_once(
@@ -191,8 +197,8 @@ async def test_optional_and_unexpected_columns_do_not_change_the_count(
     response = await deliver(client, job)
 
     assert response.status_code == 200
-    assert response.json()["data"] == {"file_id": FILE_ID, "leads": 3}
-    assert fake_db.get(DOCUMENT)["status"] == "running"
+    assert response.json()["data"] == {"file_id": FILE_ID, "sent": 3, "not_sent": 0}
+    assert fake_db.get(DOCUMENT)["status"] == "completed"
 
 
 async def test_drive_outage_returns_503_after_three_attempts(

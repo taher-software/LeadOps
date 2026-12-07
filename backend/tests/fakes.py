@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from google.api_core import exceptions
 from httplib2 import Response
+from requests import Response as HttpResponse
+from requests.structures import CaseInsensitiveDict
 
 
 class FakeFirestore:
@@ -162,3 +164,69 @@ class FakeDriveConnection:
             self._used = True
             self._drive.downloads += 1
         return self._drive.answer(url.path.rsplit("/", 1)[-1])
+
+
+class FakeResend:
+    """Resend's email API, answered below the `resend` SDK, which raises its own errors.
+
+    `calls`: every send request received, retries included, as dicts with `to`, `from`,
+    `subject`, `html` and `idempotency_key`.
+    `sent`: the addresses really emailed. A key already accepted, sent again with the same
+    email, gets the first answer and sends nothing, as Resend does for 24 h.
+    `refused`: addresses answered 422 `validation_error` (refused for this address).
+    `error`: `(status, name)` answered to every request, e.g. `(401, "missing_api_key")`.
+    `down_after`: once this many emails were sent, any new email is answered 500.
+    """
+
+    API = "https://api.resend.com/emails"
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.sent: list[str] = []
+        self.refused: set[str] = set()
+        self.error: tuple[int, str] | None = None
+        self.down_after: int | None = None
+        self._accepted: dict[str, tuple[dict[str, Any], str]] = {}
+
+    def request(self, method: str, url: str, **kwargs: Any) -> HttpResponse:
+        """Stand-in for `requests.Session.request`, the HTTP call of the SDK."""
+        if method.upper() != "POST" or url != self.API:
+            raise AssertionError(f"unexpected HTTP call: {method} {url}")
+        params, headers = kwargs.get("json") or {}, kwargs.get("headers") or {}
+        to = params.get("to")
+        email = {
+            "to": to[0] if isinstance(to, list) and len(to) == 1 else to,
+            "from": params.get("from"),
+            "subject": params.get("subject"),
+            "html": params.get("html"),
+        }
+        key = headers.get("Idempotency-Key")
+        self.calls.append({**email, "idempotency_key": key})
+        if self.error is not None:
+            return self._error(*self.error)
+        if key is not None and key in self._accepted:
+            first, message_id = self._accepted[key]
+            if first != email:
+                return self._error(409, "invalid_idempotent_request")
+            return self._answer(200, {"id": message_id})
+        if email["to"] in self.refused:
+            return self._error(422, "validation_error")
+        if self.down_after is not None and len(self.sent) >= self.down_after:
+            return self._error(500, "application_error")
+        self.sent.append(email["to"])
+        message_id = f"email-{len(self.sent)}"
+        if key is not None:
+            self._accepted[key] = (email, message_id)
+        return self._answer(200, {"id": message_id})
+
+    def _error(self, status: int, name: str) -> HttpResponse:
+        body = {"statusCode": status, "name": name, "message": f"Resend error: {name}."}
+        return self._answer(status, body)
+
+    @staticmethod
+    def _answer(status: int, body: dict[str, Any]) -> HttpResponse:
+        response = HttpResponse()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        response.headers = CaseInsensitiveDict({"content-type": "application/json"})
+        return response

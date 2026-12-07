@@ -31,8 +31,13 @@ and GCP setup.
 
 2026-12-01, slice 2 split into 2a and 2b: about 13.5 h (agents: 5.5 h, developer reviews: 8 h).
 
+2026-12-07, at gate.triage of slice 2b: about 9.5 h (agents: 3.5 h, developer reviews: 6 h).
+
 2026-12-01, at gate.code of slice 2a (before its corrections): about 11.5 h (agents: 4 h,
 developer reviews: 7.5 h).
+
+2026-12-07, at gate.code of slice 2b (before its corrections): about 9 h (agents: 3 h,
+developer reviews: 6 h).
 
 ## Contract, slice 1
 
@@ -225,3 +230,133 @@ To settle in the next contracts: findings 2 and 7 in 2b; findings 4, 5 and 8 in 
 Slice 4 lease: taken first, then `job_runs/{job_id}` is read under it, so that two simultaneous
 deliveries of one message run the job once. Busy: 503. It expires, so a crash never blocks the jobs.
 Until then, simultaneous deliveries both run the handler.
+
+Committed: 249958e (2026-12-05).
+
+# Slice 2b, send
+
+## Contract, slice 2b
+
+The `prospect_leads` handler of 2a goes on after reading the CSV (steps 1 to 3 unchanged):
+
+4. Batch: the rows `index` to `index + 49` of the CSV (`index` of `raw_leads`, 1 at the first
+   launch). Each row counts in the 50, sent or not [A3 of the first attempt: 50 rows].
+5. For each row, in order:
+   - Address: `email` trimmed and lower-cased. Empty, or invalid (not exactly one `@`, a space,
+     `,` `;` `/`, or no `.` in the domain) [B1]: no send.
+   - Send the Azibodin invitation through Resend, `Idempotency-Key` = sha256 of the normalized
+     address [B2].
+   - Accepted: counted as sent. Refused for this address (400, 404, 413, 422 not listed below):
+     no send, next row.
+   - Configuration error, the batch stops: 401, 403, a missing setting, and 400 or 422 named
+     `invalid_from_address`, `missing_required_field(s)`, `invalid_parameter`, `invalid_access`,
+     `invalid_region`, `invalid_idempotency_key` [B3, settles F2].
+     `FunctionalJobError` with a clear message, `raw_leads` `failed`, `index` unchanged.
+   - Any other error (429, 5xx, timeout, connection, 409): transient, the job is retried (3
+     attempts, then 503, file still `running`). A retry sends the batch again with the same keys:
+     Resend answers the rows already accepted without sending them twice (24 h).
+6. `raw_leads`: `index` = first row not processed, `updated_at`; status `completed` when no row
+   is left (a header-only file included, settles review finding 8), otherwise still `running`.
+   The next batch is slice 4.
+7. Marker `job_runs/{job_id}`, then the answer `data {file_id, sent, not_sent}`: the counts
+   only, `not_sent` = rows of the batch with no accepted email.
+
+Email (copied from the `generate_leads` project, same text, subject and campaign):
+- Subject "Souhaitez-vous découvrir des cas d'utilisation concrets de l'IA ?", campaign
+  `ai_video_demonstrations_nov_2026`, HTML of `generate_email(email, company)` with the yes and
+  no links `{NEWSLETTER_BASE_URL}/newsletter-response?token=...&answer=yes|no`.
+- Token: `itsdangerous` serializer, salt `azibodin-video-newsletter`, secret
+  `NEWSLETTER_SECRET_KEY` (the `SECRET_KEY` of the deployed answer page, so its links work),
+  payload `{email, campaign, nonce}`. The nonce is derived from the idempotency key instead of
+  random [B2], so a retry sends the same body. The HTML depends on the address only (the
+  company is not used by the template), so one address always gives the same body.
+- Settings, optional at startup: `RESEND_API_KEY`, `RESEND_FROM`, `NEWSLETTER_BASE_URL`,
+  `NEWSLETTER_SECRET_KEY`. Module `app/email/`, the only place that imports the Resend SDK
+  (blocking: run in a worker thread), behind an `EmailSender` interface [B4].
+- No address, token or email body in the logs or the answer.
+
+Not in 2b: duplicate addresses and the track file (slice 3); next day, lease, weekends (slice 4);
+AI search for an empty address (slice 5). No real sending before the end of slice 4.
+
+## Triage, slice 2b
+
+A (to answer):
+- **B1** address check: proposed as above. It also stops most wrong cells read as `email`
+  (review finding 2).
+- **B2** idempotency key `{file_id}:{row}` and a nonce derived from it. The random nonce of
+  `generate_leads` would make a retry a different email, which Resend refuses.
+- **B3** configuration errors: the list above, `missing_required_field(s)` included (F2).
+- **B4** module `app/email/`, as `app/llm/` for OpenAI.
+- **B5** a configuration error marks the file `failed`, so that it is relaunched once fixed.
+
+B: first batch of a small file (all sent, completed); 60 rows (50 sent, index 51, running);
+relaunch at index 51 (rows 51 to 60); empty and invalid addresses (not sent, counted); one
+address refused (the others sent); configuration error (stops, failed, index unchanged); a
+missing setting (same); Resend outage (503 after 3 attempts, no address sent twice on retry);
+redelivered message (nothing sent); email content (subject, links, token readable with the
+secret).
+
+C (neither built nor tested): rows sent before a configuration error are sent again after the
+relaunch if more than 24 h passed (slice 3 removes it); rendering in mail clients;
+deliverability; Resend answers kept less than 24 h; real Resend calls.
+
+Answers of the developer (2026-12-07): **B1** option 2 (simple address check), **B3** option 2
+(configuration errors listed above, F2 settled), **B5** option 2 (`failed`), **B2** option 3:
+the track file stays the only source of truth for "already contacted"; the Resend key is only a
+24 h safety net for retries and unknown outcomes. Key: the developer prefers the address over
+`{file_id}:{row}` (a row can change between two launches). Proposed: sha256 of the normalized
+address: confirmed. **B4** option 2 (`app/email/`). gate.triage (2b): **open** (2026-12-07T12:22:21+01:00).
+
+Interface of `app/email/` (consumed by the handler, faked by the tests at the Resend SDK, so that
+the status classification is tested through the worker route):
+- `get_email_sender() -> EmailSender` (cached); `EmailSender.send(*, to, subject, html,
+  idempotency_key) -> str` (provider message id); `ResendEmailSender` is the only importer of
+  `resend`, and runs the blocking SDK call in a worker thread.
+- `build_invitation(email) -> Invitation {subject, html}`: text, subject, campaign and links of
+  `generate_leads`; token from the address (see above).
+- Errors: `EmailConfigError(FunctionalJobError)` (configuration, missing setting included),
+  `EmailRefusedError` (this address), any other error transient.
+
+## Units, slice 2b
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| gate.triage 2b | HUMAN | - | - | B1 to B5 answered |
+| test.send | test | tests/acceptance/test_leads_prospection_send.py, conftest.py and fakes.py (extended only) | gate.triage 2b gates | red for the right reason, twice |
+| gate.tests 2b | HUMAN | - | test.send needs | explicit validation |
+| async.email | async | email/**, core/config.py, .env.example, requirements.txt (resend 2.56.2, itsdangerous 2.2.0, approved) | gate.tests 2b gates | sender, template, token |
+| async.send | async | async_jobs/prospect_leads.py | async.email needs | slice tests green, earlier ones unchanged |
+| review.crosscut 2b | review | .claude/reviews/leads-prospection.md | build units observes | report written |
+| gate.code 2b | HUMAN | - | - | explicit validation |
+
+gate.tests (2b): **open**. Validated explicitly by the developer on 2026-12-07T14:39:47+01:00 (Plannotator review with
+no change requested, then "implémente"). Frozen sha256:
+- tests/acceptance/test_leads_prospection_send.py: 7ffbf0770062db27149831b511e45aff2da0e8f2b218eef80dd81961f370083b
+- tests/acceptance/test_leads_prospection_receive.py (3 tests updated, option 1): 2b19be90351ceb4cecd05e99e5a6ee3ce8af77fe83e27fc6fec9b736433153c8
+- tests/acceptance/test_leads_prospection_launch.py: 55301d74664b132bfcefcad8ddae87f4532d1018126fbbc54f9ba856bcffe6f7
+- tests/conftest.py: cd030da2fad3c026850ad873bedf5bac2fdfb696aa745c5d966fcd7124293487
+- tests/fakes.py: b6eed4e9433ce6ef46c4006f41107aab4b0d930c7679860f1d2e7f8aab35983e
+- pytest.ini: 129fa58a9b07f881f8cbb0158fb2011351be82c974c4da50edb3fc96a629df00
+
+gate.code 2b, decisions of the developer (2026-12-07):
+- **D1** (review finding 2, Resend 409 on a same-key send with another day's token): option 2,
+  no change now. Slice 3 (track file) skips addresses already accepted, so the 409 remains only
+  when Resend accepted a send whose track write failed. C item until slice 3: a relaunch on
+  another UTC day within 24 h of a send blocks the file until the key expires, then resends.
+- **D2** (review finding 3, no pause between sends, Resend default limit about 2 requests per
+  second, a 429 restarts the batch from row 1): option 1. A pause between two sends, set by the
+  optional setting `EMAIL_SEND_INTERVAL_SECONDS` (default 0.6). Correction unit `async.send_pacing`
+  (files: async_jobs/prospect_leads.py, core/config.py, .env.example; technical test allowed in a
+  new file, frozen tests unchanged).
+- **D3** (review finding 1, progress saved before the job_runs marker, one message can send up to
+  150 rows): option 2, left to slice 4 (lease and daily cap rework this step).
+- **D4** (review finding 4, malformed addresses reach Resend; if Resend answers
+  `invalid_parameter`, one bad cell would mark the whole file failed): option 1. Address check
+  tightened: at least one character before the `@`, the domain neither starts nor ends with `.`,
+  and no whitespace of any kind (tab included), on top of the B1 rules. Frozen test 5 gets these
+  3 addresses (change shown to the developer before it is frozen again), then unit
+  `async.address_check` (file: async_jobs/prospect_leads.py).
+  Test 5 changed as decided, shown to the developer and frozen again on 2026-12-07T19:41:39+01:00 ("implémente").
+  New sha256 of tests/acceptance/test_leads_prospection_send.py:
+  d8969442aeb32c077d0fd25103ef21ad67cf40e92283ca444d1c16b052dbeaba (replaces 7ffbf077…).
+gate.code (2b): **open**. Validated explicitly by the developer on 2026-12-07T19:45:31+01:00 ("2b validé").

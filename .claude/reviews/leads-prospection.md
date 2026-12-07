@@ -309,3 +309,189 @@ needed, in-code docs match the behavior apart from finding 1 ("not a valid CSV" 
 - The red run of the frozen tests, not available to this review. Acceptance tests not reviewed.
 
 Nothing was blocked, no code was modified.
+
+# Slice 2b, send: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted working tree against `249958e`, `backend/`
+only, untracked files included. Units: async.email (`app/email/**`, `core/config.py`,
+`.env.example`, `requirements.txt`) and async.send (`async_jobs/prospect_leads.py`), with the
+frozen tests and the 10 technical tests of `tests/email/`.
+Run: `pytest` 67 passed. The six frozen hashes listed in the BOM (send, receive, launch,
+conftest, fakes, pytest.ini) match the files.
+
+## Read first
+
+1. [prospect_leads.py:136-138](../../backend/src/app/async_jobs/prospect_leads.py#L136-L138):
+   progress written before the marker; a failed marker write makes one message send two batches
+   (finding 1).
+2. [invitation.py:44-85](../../backend/src/app/email/invitation.py#L44-L85): the token is signed
+   with the start of the UTC day; on another UTC day the same key carries another body (finding 2).
+3. [resend_sender.py:46-60](../../backend/src/app/email/resend_sender.py#L46-L60): the
+   classification that decides "next row", "file failed" or "retry". Matches the contract.
+4. [prospect_leads.py:124-141](../../backend/src/app/async_jobs/prospect_leads.py#L124-L141): the
+   batch loop, 50 sequential sends with no pacing (finding 3).
+5. [prospect_leads.py:188-192](../../backend/src/app/async_jobs/prospect_leads.py#L188-L192): the
+   address check, applied literally (finding 4).
+
+The rest (`address.py`, `errors.py`, `sender.py`, settings, `.env.example`) is short and declarative.
+
+## Behaviors no frozen test covers
+
+"Mutated" = I broke it in a scratch copy and all 67 tests stayed green.
+
+- The SDK call runs in a worker thread (mutated: called directly on the event loop).
+- Resend errors are not chained into the app errors (mutated: `from e` instead of `from None`).
+- `completed` when exactly the last row is reached: a file whose length is `index + 49`, e.g. 51
+  rows at index 1 (mutated: `>=` instead of `>`, which would complete a file with row 51 unsent).
+  The code is right; only 3, 60 and 0-row files are tested.
+- The token timestamp is stable across a retry (mutated: current second); the tests run within
+  one second.
+- The order progress, then marker (mutated: swapped): no test makes a Firestore write fail there.
+
+Covered, as checked by mutation: 409 transient, each listed configuration type, 403 as
+configuration, the forbidden characters, the `.` check, lower-casing, the derived nonce, `failed`
+on a configuration error.
+
+## Severity counts
+
+blocking 0 · warning 3 · info 3. Score: 88.
+
+## Findings
+
+### 1. A failed marker write sends the next batch on the retry
+
+Location:    backend/src/app/async_jobs/prospect_leads.py:136-138
+Severity:    warning
+Description: `_save_progress` moves `index` to 51, then `_mark_done` fails (transient Firestore
+             error). Backoff retries the same job: the marker is absent, the file is `running` at
+             51, so rows 51 to 100 are sent by the same message. Up to 150 rows over the 3
+             attempts, more if the 503 is redelivered and the write keeps failing. No address is
+             emailed twice, but the "50 rows per working day" decision is broken and the job is not
+             idempotent on `job_id`. The order follows the contract (step 6 then 7); the reverse
+             order is not safe either (marker stored, progress lost: the redelivery is ignored and
+             the batch is redone the next day). The wrapper has no batch or transaction write.
+             Not blocking: the trigger is a write failure right after a successful write, and the
+             slice 4 cap (`batch_date`, `rows_today`) would bound it.
+Suggestion:  make the progress write carry the job: add `last_job_id` to `RawLeads`, written in
+             the same `update_document` as `index` and `status`, and treat
+             `raw_leads.last_job_id == job.job_id` as done in step 1. One write, atomic, no new
+             wrapper method. It changes the stored model: a contract point for the developer, to
+             settle now or with the slice 4 cap.
+
+### 2. Same key, different body on another UTC day: 409 loop, then a second email
+
+Location:    backend/src/app/email/invitation.py:72-85 (token), resend_sender.py:58-60 (409 transient)
+Severity:    warning
+Description: build point 1. The body depends on the address and the UTC day. Within 24 h of a
+             first send, a send of the same address on another UTC day reuses the key with another
+             body: Resend answers 409 `invalid_idempotent_request`, which the contract makes
+             transient. Example: configuration error at 09:00 (Tunis) on day D after rows 1 to 10
+             were accepted; fixed and relaunched at 08:00 on D+1 (23 h later). Rows 1 to 10 get
+             409, the batch stops at row 1 on each of the 3 attempts, 503, Pub/Sub redelivers; about
+             one hour later the keys expire and rows 1 to 10 get a second email. So the C item
+             "rows sent before a configuration error are sent again after more than 24 h" really
+             applies as soon as the relaunch is on another UTC day, and the file is stuck in 503
+             until the key expires. Same mechanism for a retry or redelivery that crosses 00:00
+             UTC (01:00 Tunis), i.e. an outage of 16 h or more after a 09:00 run. The BOM text
+             ("the HTML depends on the address only") no longer matches the code; the module
+             docstring does.
+             Fixing the timestamp to the launch instead would break the 90-day token validity on
+             long files, so the day anchor itself is a reasonable choice.
+Suggestion:  classify 409 `invalid_idempotent_request` as "already accepted": the key proves
+             Resend accepted an email for this address in the last 24 h, so count it as sent and
+             go on; keep `concurrent_idempotent_requests` (409) transient. Contract change (step 5
+             lists 409 as transient), for the developer. Otherwise record in the BOM that the C
+             item's window is "another UTC day", not "more than 24 h". Slice 3 (track file)
+             removes the second email in both cases, not the 503 loop.
+
+### 3. 50 sends back to back with no pacing against the Resend rate limit
+
+Location:    backend/src/app/async_jobs/prospect_leads.py:127-129
+Severity:    warning
+Description: the batch sends 50 emails in sequence as fast as the API answers. Resend documents a
+             per-team request rate limit (2 requests per second by default at the time of
+             writing; not verified against the account). A 429 is transient: the whole batch is
+             retried from row 1, and the replays of the rows already accepted are requests too, so
+             each attempt hits the limit sooner; 3 attempts, then 503 and redelivery. On the
+             normal path, the batch can fail every day without any outage. The fake answers at
+             once, so no test can show it. It also lengthens one delivery (slice 2a finding 4,
+             planned for slice 4).
+Suggestion:  pace the sends in `_send_invitation`'s loop to the account's limit (e.g.
+             `await asyncio.sleep(0.5)` between two real sends, the interval as a setting), or
+             wrap `ResendEmailSender.send` with a small limiter. Check the account's actual limit
+             before slice 4 opens real sending.
+
+### 4. Address check applied literally
+
+Location:    backend/src/app/async_jobs/prospect_leads.py:188-192
+Severity:    info
+Description: build point 2. `@example.tn`, `a@.tn`, `a@b.` and an inner tab or newline pass the
+             check. They are sent to Resend, which answers a validation error: `EmailRefusedError`,
+             counted in `not_sent`, next row. Harmless as long as Resend does not answer such an
+             address with a type listed as configuration (`invalid_parameter` is generic; not
+             verifiable offline). If it did, one bad cell would mark the file `failed` on every
+             relaunch.
+Suggestion:  add a non-empty local part and a domain that neither starts nor ends with `.`, and
+             use `str.split()`-style whitespace instead of `" "` only. Two lines, still the
+             "simple check" of B1. Before slice 4, confirm with one real call which error type
+             Resend gives an invalid recipient.
+
+### 5. `resend.api_key` is module state, written by each worker thread
+
+Location:    backend/src/app/email/resend_sender.py:109-113
+Severity:    info
+Description: the key is set on the SDK module at each send from a worker thread. With a single
+             key this is harmless; two senders with different keys (tests, a second account)
+             would race on it.
+Suggestion:  set it once in `ResendEmailSender.__init__` (or in `get_email_sender`) and document
+             that the SDK holds one key per process.
+
+### 6. BOM wording of the token and the C item
+
+Location:    .claude/specs/leads-prospection.md, slice 2b contract ("The HTML depends on the
+             address only") and C list ("if more than 24 h passed")
+Severity:    info
+Description: both statements are wider than the code: the body depends on the UTC day too, and
+             the duplicate window starts on the next UTC day (finding 2).
+Suggestion:  update the two sentences when finding 2 is settled.
+
+## Build points raised, assessed
+
+1. UTC-day timestamp: needed for a same-day retry; the risk is real but narrower than "a retry
+   crosses midnight": see finding 2, which also covers the relaunch case.
+2. Literal address check: finding 4, info.
+3. Progress before marker: finding 1, warning.
+4. Rows resent after a relaunch: the known C item; its window is wider than written (finding 2).
+   Rows sent before a configuration error stay counted nowhere, as the contract says (`index`
+   unchanged).
+
+## Checked, no finding
+
+- Secrets and addresses: logs carry job id, type, status, error type, outcome and counts only;
+  `raise classified from None` drops the Resend message; the transient `ResendError` is re-raised
+  but only its type reaches `_log_giveup` (`logger=None` kept); API key and newsletter secret are
+  `SecretStr`; error messages name settings or the status and type, never an address or token.
+- Single importer: `resend` is imported in `email/resend_sender.py` only (and in tests).
+- Blocking SDK call in `asyncio.to_thread`; SDK default HTTP timeout 30 s per request.
+- Idempotency: marker checked first, file status checked, `raw_leads` written once at the end so a
+  retry restarts at the same `index`; email key = sha256 of the normalized address, and the nonce
+  derived from it, as B2 decided. Redelivery test present.
+- Classification vs contract: 401/403 and the seven listed types under 400/422 are configuration;
+  other 400/404/413/422 refused; 409, 429, 5xx, unknown, network transient. Missing settings
+  (Resend and newsletter) raise `EmailConfigError` before any request. A configuration error marks
+  `failed` with `index` unchanged and no marker, so a redelivery is ignored.
+- Answer `data {file_id, sent, not_sent}`, counts only; `completed` for a header-only file.
+- Settings in `core/config.py` and `.env.example`, optional at startup; `resend 2.56.2` and
+  `itsdangerous 2.2.0` match the approved list. No Google SDK outside `gcp/`, collections from the
+  enum, Pydantic v2 idioms, no factory vocabulary in the code docs.
+- Extending the 2a handler is allowed by the BOM before its first release.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- No real Resend call: the rate limit (finding 3), the error type for an invalid recipient
+  (finding 4) and the 409 behavior (finding 2) come from documentation and reading.
+- The red run of the frozen tests is not available to this review. Acceptance and technical tests
+  not reviewed for content.
+
+Nothing was blocked, no code was modified.

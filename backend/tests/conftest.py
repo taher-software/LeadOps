@@ -1,14 +1,19 @@
 """Shared fixtures: settings, fake Firestore and Pub/Sub, no network, HTTP client of the app."""
 
+import importlib
+import importlib.util
 import socket
 import time
 from asyncio import base_events, futures
 from collections.abc import AsyncIterator, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import google_auth_httplib2
 import httpx
 import pytest
+import requests
+import resend
 from google.cloud import firestore, pubsub_v1
 
 from app import gcp
@@ -16,6 +21,7 @@ from app.core.config import Settings, get_settings
 from app.main import app
 from tests.fakes import FakeClient, FakeFirestore, PublishSpy
 from tests.fakes import FakeDrive
+from tests.fakes import FakeResend
 
 
 @pytest.fixture(autouse=True)
@@ -102,3 +108,48 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
         yield http
+
+
+EMAIL_SETTINGS = {
+    "RESEND_API_KEY": "re_test_key",
+    "RESEND_FROM": "Azibodin <hello@azibodin.example>",
+    "NEWSLETTER_BASE_URL": "https://newsletter.azibodin.example",
+    "NEWSLETTER_SECRET_KEY": "test-newsletter-secret",
+}
+
+
+def _clear_email_caches() -> None:
+    """Forget the settings and the cached email sender (`app.email`, once it exists)."""
+    get_settings.cache_clear()
+    if importlib.util.find_spec("app.email") is not None:
+        importlib.import_module("app.email").get_email_sender.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def email_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
+    """Fake email settings; the SDK starts with no API key, so the app must give its own."""
+    for name, value in EMAIL_SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(resend, "api_key", None)
+    _clear_email_caches()
+    yield dict(EMAIL_SETTINGS)
+    _clear_email_caches()
+
+
+@pytest.fixture
+def unset_setting(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Remove one setting from the environment, as if it had never been configured."""
+
+    def unset(name: str) -> None:
+        monkeypatch.delenv(name)
+        _clear_email_caches()
+
+    return unset
+
+
+@pytest.fixture(autouse=True)
+def resend_api(monkeypatch: pytest.MonkeyPatch) -> FakeResend:
+    """Faked below the real `resend` SDK, which builds the requests and raises its own errors."""
+    fake = FakeResend()
+    monkeypatch.setattr(requests.Session, "request", fake.request)
+    return fake

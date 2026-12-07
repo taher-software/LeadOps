@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -49,6 +49,22 @@ class Settings(BaseSettings):
     drive_folder_id: str | None = None
     # Seconds to wait for each HTTP request to Drive.
     drive_timeout: float = 60.0
+
+    # Email (optional at startup: app.email raises a clear error naming what is missing
+    # when an email is built or sent).
+    # Resend API key (https://resend.com/api-keys), with the "sending access" permission.
+    resend_api_key: SecretStr | None = None
+    # Sender of the emails, on a domain verified in Resend, e.g. "Azibodin <hello@azibodin.com>".
+    resend_from: str | None = None
+    # Base URL of the deployed newsletter answer page; the invitation links point to
+    # {newsletter_base_url}/newsletter-response.
+    newsletter_base_url: str | None = None
+    # SECRET_KEY of the deployed newsletter answer page: it signs the tokens of the links,
+    # so the page can read them.
+    newsletter_secret_key: SecretStr | None = None
+    # Seconds to wait between two emails sent in a batch. Resend allows about 2 requests per
+    # second by default, and a rate-limit answer makes the whole batch start again.
+    email_send_interval_seconds: float = Field(default=0.6, ge=0)
 
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"

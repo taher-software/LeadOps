@@ -21,3 +21,16 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 2a receive | implementation | agents | 2026-12-01T14:59:34+01:00 | 2026-12-01T15:05:27+01:00 | 6 | 0 |
 | leads-prospection | 2a receive | cross-cutting review | agents | 2026-12-01T15:05:27+01:00 | 2026-12-01T15:08:58+01:00 | 4 | 0 |
 | leads-prospection | 2a receive | code review | developer | 2026-12-01T15:08:58+01:00 | 2026-12-01T20:23:32+01:00 | ? | 0 |
+| leads-prospection | 2b send | contract | agents | ? (not stamped) | 2026-12-05T16:18:42+01:00 | ? | 0 |
+| leads-prospection | 2b send | triage answers | developer | 2026-12-05T16:18:42+01:00 | 2026-12-07T12:22:21+01:00 | ? | 0 |
+| leads-prospection | 2b send | tests written | agents | 2026-12-07T12:22:21+01:00 | 2026-12-07T12:26:45+01:00 | 4 | 0 |
+| leads-prospection | 2b send | tests review | developer | 2026-12-07T12:26:45+01:00 | 2026-12-07T14:39:47+01:00 | ? | 0 |
+| leads-prospection | 2b send | implementation | agents | 2026-12-07T14:39:47+01:00 | 2026-12-07T14:44:57+01:00 | 5 | 0 |
+| leads-prospection | 2b send | cross-cutting review | agents | 2026-12-07T14:44:57+01:00 | 2026-12-07T14:48:20+01:00 | ? | 0 |
+| leads-prospection | 2b send | code review | developer | 2026-12-07T14:48:20+01:00 | 2026-12-07T15:49:26+01:00 | ? | 0 |
+| leads-prospection | 2b send | code corrections | agents | 2026-12-07T15:49:26+01:00 | 2026-12-07T15:50:36+01:00 | ? | 1 |
+| leads-prospection | 2b send | code review | developer | 2026-12-07T15:50:36+01:00 | 2026-12-07T18:48:07+01:00 | ? | 1 |
+| leads-prospection | 2b send | test corrections | agents | 2026-12-07T18:48:07+01:00 | 2026-12-07T18:48:42+01:00 | ? | 1 |
+| leads-prospection | 2b send | tests review | developer | 2026-12-07T18:48:42+01:00 | 2026-12-07T19:41:39+01:00 | ? | 1 |
+| leads-prospection | 2b send | code corrections | agents | 2026-12-07T19:41:39+01:00 | 2026-12-07T19:42:26+01:00 | ? | 2 |
+| leads-prospection | 2b send | code review | developer | 2026-12-07T19:42:26+01:00 | 2026-12-07T19:45:31+01:00 | ? | 2 |
