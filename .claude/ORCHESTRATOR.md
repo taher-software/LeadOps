@@ -163,6 +163,15 @@ For each slice: tests -> developer review -> implementation -> developer review 
 
 It is presented with the slices and the time estimate (§10).
 
+**Asking for a decision** (an A item, an open question, any choice left to the developer), in
+French, so that it can be decided without asking back:
+1. The problem, in one plain sentence; a technical term is explained or avoided.
+2. A concrete example with small made-up data, told as a short timeline.
+3. The options (two, at most three), each applied to that same example.
+4. The recommendation and why, in one line, with the risk of the other options.
+
+At most three decisions per message; the next ones follow once these are answered.
+
 **`gate.tests`**
 - `test-agent` derives the tests from the contract, never from implementation code. They fail
   for the right reason.
