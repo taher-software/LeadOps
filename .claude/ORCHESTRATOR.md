@@ -164,13 +164,25 @@ For each slice: tests -> developer review -> implementation -> developer review 
 It is presented with the slices and the time estimate (§10).
 
 **Asking for a decision** (an A item, an open question, any choice left to the developer), in
-French, so that it can be decided without asking back:
-1. The problem, in one plain sentence; a technical term is explained or avoided.
-2. A concrete example with small made-up data, told as a short timeline.
-3. The options (two, at most three), each applied to that same example.
-4. The recommendation and why, in one line, with the risk of the other options.
+French, as schemas an engineer reads at a glance, not prose. Text only where a schema cannot say
+it. Each decision is one compact block:
 
-At most three decisions per message; the next ones follow once these are answered.
+```text
+D<n> · <title>
+Mechanism   A ──▶ B ──▶ C           the flow involved today (ASCII, ≤ 5 lines)
+Gap         where it breaks, marked ✗ on the flow
+Case        t0 event → t1 event → result   (one made-up case, one line per step)
+| option | same case → result | cost |    one row per option (2, at most 3)
+Reco        option · reason · risk of the others   (one line)
+```
+
+Scenarios are drawn as **UML sequence diagrams in ASCII** (participants as columns, messages as
+arrows, `alt` / `loop` frames for variants), since the chat renders no Mermaid. The gap of a
+decision is marked ✗ on the sequence, then a table applies each option to that same case.
+Variants of one flow (a test list, edge cases) go in a decision table. Prefer decision tables
+(`state × event → outcome`) and sequences to sentences. At most three
+decisions per message; the next ones follow once these are answered. The same schematic style
+applies to contract summaries and test descriptions shown to the developer.
 
 **`gate.tests`**
 - `test-agent` derives the tests from the contract, never from implementation code. They fail
