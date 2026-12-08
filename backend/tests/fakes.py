@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 from concurrent.futures import Future
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -116,14 +117,118 @@ class FakeDrive:
     """Files of the Drive account. `down`: every call fails; `downloads`: downloads started.
 
     The retries made by the SDK inside one download are not counted as downloads.
+    `files`: content by file id. A file also has metadata (`meta`: name, parents, createdTime,
+    trashed) when it was added with `add_file` or created through the API; only those files
+    are found by a search (`files.list` with `q`). Created files get a later `createdTime`
+    than any added one. Without `orderBy`, a search answers the newest first: Drive promises
+    no order, so the oldest is never found by chance.
+    `read_only`: files the account may read but not edit: `capabilities.canEdit` is false and
+    `files.update` answers 403 `insufficientFilePermissions`.
+    `quota_exceeded`: the storage of the account is full: `files.update` and `files.create`
+    answer 403 `storageQuotaExceeded`, while `canEdit` stays true.
+    `files.get` without `alt=media` answers the metadata of the file, `capabilities` included,
+    whatever `fields` selects; a search adds `capabilities` when its `fields` names it.
     """
 
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
         self.google_sheets: set[str] = set()
         self.no_rights: set[str] = set()
+        self.read_only: set[str] = set()
+        self.quota_exceeded = False
         self.down = False
         self.downloads = 0
+        self.meta: dict[str, dict[str, Any]] = {}
+        self._created = 0
+
+    def add_file(
+        self, name: str, content: bytes, *, folder: str = "root", created_time: str,
+        trashed: bool = False,
+    ) -> str:
+        """Put a named file in a folder (`root`: My Drive); returns its id."""
+        file_id = f"added-{len(self.meta) + 1}"
+        self.files[file_id] = content
+        self.meta[file_id] = {
+            "id": file_id, "name": name, "parents": [folder], "createdTime": created_time,
+            "trashed": trashed, "mimeType": "text/csv",
+        }
+        return file_id
+
+    def named(self, name: str) -> list[str]:
+        """Ids of the files with this name, trashed included, oldest first."""
+        found = [meta for meta in self.meta.values() if meta["name"] == name]
+        return [meta["id"] for meta in sorted(found, key=lambda meta: meta["createdTime"])]
+
+    def search(self, params: dict[str, list[str]]) -> tuple[Response, bytes]:
+        """`files.list`: the files matching `q`, in `orderBy` order, at most `pageSize`."""
+        if self.down:
+            return self._error(503, "backendError", "Service unavailable.")
+        matches = [meta for meta in self.meta.values() if _matches(meta, params.get("q", [""])[0])]
+        matches.sort(key=lambda meta: meta["createdTime"], reverse=True)
+        for key in reversed(params.get("orderBy", [""])[0].split(",")):
+            if key.strip():
+                field, *direction = key.split()
+                if field not in ("createdTime", "modifiedTime", "name"):
+                    raise AssertionError(f"unsupported Drive orderBy: {key}")
+                sort_on = "createdTime" if field == "modifiedTime" else field
+                matches.sort(key=lambda meta: meta[sort_on], reverse=direction == ["desc"])
+        if "pageSize" in params:
+            matches = matches[: int(params["pageSize"][0])]
+        found = [copy.deepcopy(meta) for meta in matches]
+        if "capabilities" in params.get("fields", [""])[0]:
+            found = [{**meta, "capabilities": self._capabilities(meta["id"])} for meta in found]
+        return self._json({"files": found})
+
+    def metadata(self, file_id: str) -> tuple[Response, bytes]:
+        """`files.get` without `alt=media`: the metadata of the file, capabilities included."""
+        if self.down:
+            return self._error(503, "backendError", "Service unavailable.")
+        if file_id not in self.files:
+            return self._error(404, "notFound", f"File not found: {file_id}.")
+        meta = copy.deepcopy(self.meta.get(file_id, {"id": file_id}))
+        return self._json({**meta, "capabilities": self._capabilities(file_id)})
+
+    def _capabilities(self, file_id: str) -> dict[str, bool]:
+        return {"canEdit": file_id not in self.read_only}
+
+    def _storage_full(self) -> tuple[Response, bytes]:
+        message = "The user's Drive storage quota has been exceeded."
+        return self._error(403, "storageQuotaExceeded", message)
+
+    def create(self, metadata: dict[str, Any], content: bytes) -> tuple[Response, bytes]:
+        """`files.create` with an upload: a new file, in `parents` or else at the root."""
+        if self.down:
+            return self._error(503, "backendError", "Service unavailable.")
+        if self.quota_exceeded:
+            return self._storage_full()
+        self._created += 1
+        file_id = f"created-{self._created}"
+        self.files[file_id] = content
+        self.meta[file_id] = {
+            "id": file_id, "name": metadata.get("name", "Untitled"),
+            "parents": list(metadata.get("parents") or ["root"]),
+            "createdTime": f"2099-01-01T00:00:{self._created:02d}.000Z",
+            "trashed": False, "mimeType": metadata.get("mimeType", "text/csv"),
+        }
+        return self._json({"id": file_id})
+
+    def update(self, file_id: str, content: bytes) -> tuple[Response, bytes]:
+        """`files.update` with an upload: the content of an existing file is replaced."""
+        if self.down:
+            return self._error(503, "backendError", "Service unavailable.")
+        if file_id not in self.files:
+            return self._error(404, "notFound", f"File not found: {file_id}.")
+        if file_id in self.read_only:
+            message = "The user does not have sufficient permissions for this file."
+            return self._error(403, "insufficientFilePermissions", message)
+        if self.quota_exceeded:
+            return self._storage_full()
+        self.files[file_id] = content
+        return self._json({"id": file_id})
+
+    @staticmethod
+    def _json(body: dict[str, Any]) -> tuple[Response, bytes]:
+        return Response({"status": "200", "content-type": "application/json"}), json.dumps(body).encode()
 
     def connect(self, credentials: Any, http: Any = None) -> "FakeDriveConnection":
         return FakeDriveConnection(self)
@@ -158,12 +263,85 @@ class FakeDriveConnection:
 
     def request(self, uri: str, method: str = "GET", **kwargs: Any) -> tuple[Response, bytes]:
         url = urlsplit(uri)
-        if method != "GET" or parse_qs(url.query).get("alt") != ["media"]:
+        params = parse_qs(url.query)
+        if method == "GET" and url.path == "/drive/v3/files":
+            return self._drive.search(params)
+        if method in ("POST", "PATCH") and url.path.startswith("/upload/drive/v3/files"):
+            return self._upload(method, url.path, params, kwargs)
+        if method == "GET" and url.path.startswith("/drive/v3/files/") and params.get("alt") != ["media"]:
+            return self._drive.metadata(url.path.rsplit("/", 1)[-1])
+        if method != "GET" or params.get("alt") != ["media"]:
             raise AssertionError(f"unexpected Drive call: {method} {uri}")
         if not self._used:
             self._used = True
             self._drive.downloads += 1
         return self._drive.answer(url.path.rsplit("/", 1)[-1])
+
+    def _upload(
+        self, method: str, path: str, params: dict[str, list[str]], kwargs: dict[str, Any]
+    ) -> tuple[Response, bytes]:
+        """`files.create` (POST) or `files.update` (PATCH) with a one-request upload."""
+        body = kwargs.get("body") or b""
+        body = body.encode() if isinstance(body, str) else body
+        headers = {name.lower(): value for name, value in (kwargs.get("headers") or {}).items()}
+        upload_type = params.get("uploadType", [""])[0]
+        if upload_type == "multipart":
+            metadata, content = _multipart(headers["content-type"], body)
+        elif upload_type == "media":
+            metadata, content = {}, body
+        else:
+            raise AssertionError(f"unsupported Drive upload type: {upload_type or 'none'}")
+        if method == "POST" and path == "/upload/drive/v3/files":
+            return self._drive.create(metadata, content)
+        if method == "PATCH":
+            return self._drive.update(path.rsplit("/", 1)[-1], content)
+        raise AssertionError(f"unexpected Drive call: {method} {path}")
+
+
+_QUERY_TERMS = [
+    (re.compile(r"name\s*=\s*'((?:[^'\\]|\\.)*)'"), lambda meta, m: meta["name"] == _unquote(m[1])),
+    (re.compile(r"'((?:[^'\\]|\\.)*)'\s+in\s+parents"), lambda meta, m: _unquote(m[1]) in meta["parents"]),
+    (re.compile(r"trashed\s*=\s*(true|false)"), lambda meta, m: meta["trashed"] == (m[1] == "true")),
+    (re.compile(r"mimeType\s*=\s*'([^']*)'"), lambda meta, m: meta["mimeType"] == m[1]),
+    (re.compile(r"mimeType\s*!=\s*'([^']*)'"), lambda meta, m: meta["mimeType"] != m[1]),
+]
+
+
+def _unquote(value: str) -> str:
+    return re.sub(r"\\(.)", r"\1", value)
+
+
+def _matches(meta: dict[str, Any], query: str) -> bool:
+    """A Drive search query made of terms joined by `and`: name, parent, trashed, mimeType."""
+    for term in (t.strip() for t in re.split(r"\s+and\s+", query.strip(), flags=re.I) if t.strip()):
+        for pattern, test in _QUERY_TERMS:
+            found = pattern.fullmatch(term)
+            if found:
+                if not test(meta, found):
+                    return False
+                break
+        else:
+            raise AssertionError(f"unsupported Drive query term: {term}")
+    return True
+
+
+def _multipart(content_type: str, body: bytes) -> tuple[dict[str, Any], bytes]:
+    """The JSON metadata and the content of a `multipart/related` upload."""
+    boundary = re.search(r'boundary="?([^";]+)"?', content_type)
+    if boundary is None:
+        raise AssertionError(f"multipart upload without boundary: {content_type}")
+    parts = body.split(b"--" + boundary[1].encode())[1:-1]
+    payloads = []
+    for part in parts:
+        part = part[2:] if part.startswith(b"\r\n") else part[1:]
+        crlf, lf = part.find(b"\r\n\r\n"), part.find(b"\n\n")
+        if lf == -1 or -1 < crlf < lf:
+            payload = part[crlf + 4:]
+        else:
+            payload = part[lf + 2:]
+        payloads.append(payload[:-2] if payload.endswith(b"\r\n") else payload[:-1])
+    metadata, content = payloads
+    return json.loads(metadata), content
 
 
 class FakeResend:

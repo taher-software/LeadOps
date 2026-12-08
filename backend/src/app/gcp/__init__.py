@@ -44,12 +44,17 @@ runs as.
 
     file_id = get_drive_client().upload(pdf_bytes, "proposal.pdf", mime_type="application/pdf")
     content = await get_async_drive_client().download(file_id)
+    ids = await get_async_drive_client().find_files("track.csv")   # same name, oldest first
+    if await get_async_drive_client().can_edit(ids[0]):
+        await get_async_drive_client().update(ids[0], csv_bytes, mime_type="text/csv")
 
 The Drive getters act as one Google user (not a service account) through the
 optional `DRIVE_CLIENT_ID`, `DRIVE_CLIENT_SECRET` and `DRIVE_REFRESH_TOKEN`
-settings, and raise a `RuntimeError` naming any that is missing. Uploads go to
-`DRIVE_FOLDER_ID` when set, otherwise to the root of the user's My Drive.
-`DriveFileError` is the error of a download answered 404 or 403.
+settings, and raise a `RuntimeError` naming any that is missing. Uploads and
+searches by name use `DRIVE_FOLDER_ID` when set, otherwise the root of the
+user's My Drive. `DriveFileError` (with its `status_code`) is the error of a
+download, an update or `can_edit` answered 404 or 403, and of an upload
+answered 403; a 403 rate limit is not one.
 """
 
 from functools import lru_cache

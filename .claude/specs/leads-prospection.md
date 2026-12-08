@@ -39,6 +39,12 @@ developer reviews: 7.5 h).
 2026-12-07, at gate.code of slice 2b (before its corrections): about 9 h (agents: 3 h,
 developer reviews: 6 h).
 
+2026-12-07, at gate.triage of slice 3 (split into 3a and 3b): about 9.5 h (agents: 3.5 h,
+developer reviews: 6 h).
+
+2026-12-08, at gate.code of slice 3a (before its corrections): about 8.5 h (agents: 3 h,
+developer reviews: 5.5 h).
+
 ## Contract, slice 1
 
 `POST /leads/prospection`, body `ProspectionStart {file_id: non-empty, ^[A-Za-z0-9_-]+$}`.
@@ -360,3 +366,135 @@ gate.code 2b, decisions of the developer (2026-12-07):
   New sha256 of tests/acceptance/test_leads_prospection_send.py:
   d8969442aeb32c077d0fd25103ef21ad67cf40e92283ca444d1c16b052dbeaba (replaces 7ffbf077…).
 gate.code (2b): **open**. Validated explicitly by the developer on 2026-12-07T19:45:31+01:00 ("2b validé").
+
+## Contract, slice 3
+
+The track file `track_prospection.csv` is the only source of truth for "this address was already
+emailed" (B2), across every source file: one track file for all of them.
+
+Location: the Drive folder `DRIVE_FOLDER_ID`, else the root of My Drive. Found by name, not
+trashed; several matches: the oldest. The name is a constant, not a setting.
+
+Columns, in this order: ident, denomination, activite, telephone, gouvernorat, responsable,
+email, telephone_detail, url (the expected fields, empty when the source lacks one), then
+`sent`, `interested`, `validated`. A source column outside this list never appears.
+
+The `prospect_leads` handler, after reading the CSV and before the batch:
+1. Find the track file and download it. None yet: start from an empty one.
+   Unreadable (not UTF-8, 0 bytes, no `email` or no `sent` column): `FunctionalJobError`,
+   `raw_leads` `failed`, nothing sent, the track file never overwritten.
+2. Already emailed = the normalized `email` of every track row whose `sent` is `yes`
+   (case-insensitive), plus the addresses accepted earlier in this batch.
+3. For each row of the batch, before the send of 2b: an address already emailed is not sent,
+   counted in `not_sent`.
+4. Each row of the batch, sent or not, is merged into the track rows: `sent` = `yes` when
+   accepted, empty otherwise; `interested` and `validated` empty. A row already present (same
+   values in the expected fields: a retry or a relaunch) is not appended again, and its `sent`
+   may only go from empty to `yes`. Rows already in the file, manual edits of `interested` and
+   `validated` included, are kept as they are.
+5. Upload: update the existing track file, or create it. [A2: also when the batch stops early]
+6. Then `raw_leads` and the marker, as in 2b.
+
+Drive wrapper additions (`gcp/drive.py`): `find_file(name, folder_id=None) -> str | None` and
+`update(file_id, data, mime_type) -> str`.
+
+Answer unchanged: `data {file_id, sent, not_sent}`. No address in the logs.
+
+Not in 3: one job at a time and the lease (slice 4; until then two files processed at the same
+moment can overwrite each other's track rows), the daily cap and next day (slice 4), AI search
+(slice 5). No real sending before the end of slice 4.
+
+## Slices 3a and 3b
+
+Slice 3 is split so that each review fits its time:
+
+| slice | what can be checked at its end | depends_on |
+|---|---|---|
+| 3a track written | after a batch the track file is on Drive: created, or updated with the old rows and manual edits kept; columns as above; an unreadable track file stops the file | 2b |
+| 3b no duplicate | an address of the track file, or seen earlier in the batch, gets no email; a retry or relaunch does not append rows twice; A1 and A2 as decided | 3a |
+
+## Triage, slice 3
+
+A (to answer):
+- **A1** a reservation in Firestore before each send (`lead_sends`, the old decision "claims in
+  Firestore"), or the track file and the Resend key only (B2), with the gap "Drive down for more
+  than 24 h right after a batch" left as a C item.
+- **A2** upload the track file also when the batch stops early (configuration error, outage
+  after the retries), with the rows already accepted. Closes D1 for the relaunch.
+
+B: the items of the contract above, each tested in 3a or 3b.
+
+C (neither built nor tested): two files processed at the same moment (slice 4 lease); a track
+file edited by hand during a batch; the track file over 10 MB; rows reordered in the source
+between two launches.
+
+## Units, slice 3a (3b written once 3a is validated)
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| gate.triage 3 | HUMAN | - | - | A1, A2 answered |
+| test.track | test | tests/acceptance/test_leads_prospection_track.py, conftest.py and fakes.py (extended only: FakeDrive find, create, update) | gate.triage 3 gates | red for the right reason, twice |
+| gate.tests 3a | HUMAN | - | test.track needs | explicit validation |
+| async.drive_track | async | gcp/drive.py, gcp/__init__.py | gate.tests 3a gates | find_file and update work against the fake |
+| async.track_file | async | async_jobs/track_file.py (new: read, merge, write the track CSV) | async.drive_track needs (singleton per role) | parse and merge rules |
+| async.track_send | async | async_jobs/prospect_leads.py | async.drive_track, async.track_file needs | slice tests green, earlier ones unchanged |
+| review.crosscut 3a | review | .claude/reviews/leads-prospection.md | build units observes | report written |
+| gate.code 3a | HUMAN | - | - | explicit validation |
+
+Answers of the developer (2026-12-08T11:09:37+01:00): **A1** option 2, no Firestore reservation; the gap "Drive down
+for more than 24 h right after a batch, Resend key expired" is a C item (up to 50 duplicates,
+once). **A2** option 1: the track file is also uploaded when the batch stops early
+(configuration error, outage after the retries), with the rows already processed; built in 3b.
+gate.triage (3): **open** (2026-12-08T11:09:37+01:00).
+
+Slice 3a, precisions taken by the orchestrator (B, from the contract, tests do not pin them):
+`find_file(name, folder_id=None)` searches `folder_id`, else `default_folder_id`, else the root,
+like `upload`; the track file is written UTF-8 without BOM, `text/csv`; `sent` is written `yes`.
+
+Slice 3a, tests review: the developer refuses "oldest of two track files" (2026-12-08T12:38:20+01:00).
+- Two or more files named track_prospection.csv in the folder (not trashed): name conflict,
+  `FunctionalJobError`, raw_leads `failed`, nothing sent, every file left untouched.
+- **A3** option 2: every failure of the job that marks raw_leads `failed` (source file refused
+  in 2a, sender configuration error, track file unreadable, name conflict) sends an alert email
+  to the new optional setting `ADMIN_EMAIL`, through the existing `EmailSender`. Content:
+  file_id, reason, what to do; no lead address. `ADMIN_EMAIL` unset, or the alert itself
+  failing: the failure is logged, the job answer is unchanged (failed). Resend idempotency key
+  of the alert: sha256 of `alert:{job_id}`. A failure of the launch endpoint is not concerned.
+- **A4** option 1: the alert of a name conflict says to merge the files into one and never delete
+  both (the track file is the only memory of who was contacted). C item: if both are deleted
+  anyway, a new empty track file is created and earlier contacts can be emailed again.
+- Units: new `async.alert` (email/**, core/config.py, .env.example) before
+  `async.track_send`; `async.track_send` wires the alert into the failure path.
+
+gate.tests (3a): **open**. Validated explicitly by the developer on 2026-12-08T13:28:56+01:00 (Plannotator review with
+no change requested, then "implement"). Frozen sha256:
+- tests/acceptance/test_leads_prospection_track.py: 836527bd86441dc30b46d85e2e052a4a63c75391ee466b5a80fbcbf9a69e3241
+- tests/fakes.py: f3553dd7a604d1f34e8a967eaef5cb72e574d8f5724004e1eea8f24cc9c96194
+- unchanged: launch 55301d74…, receive 2b19be90…, send d8969442…, conftest cd030da2…, pytest.ini 129fa58a…
+
+gate.code 3a, decisions of the developer (2026-12-08T14:17:45+01:00):
+- **D1** (review finding 1, stray quote): option 1. The track file is parsed with
+  `strict=True`; a CSV error makes it unreadable (failed + alert, file untouched).
+- **D2** (review finding 2, track file not writable): option 1. Before the batch, the job reads
+  the track file's `capabilities/canEdit`; false → `FunctionalJobError` (new reason, e.g.
+  track file not writable), failed + alert, nothing sent. A 403 on the final update or create is
+  also functional (failed + alert); a 404 on update stays transient.
+- **D3** (review finding 3, second track file after a lost create answer): option 1, C item
+  (the next run stops on the name conflict and alerts, A4).
+- Minor, applied: `find_file` removed (contract: `find_files`); the sender-configuration alert
+  stays a log when Resend is down; the alert text stays in French; the 3b tests of "no double
+  append" are written as regression tests (merge already implements it).
+- Tests: new acceptance cases for D1 and D2 in test_leads_prospection_track.py (shown to the
+  developer before being frozen), then units `async.track_fixes` (track_file.py, gcp/drive.py,
+  gcp/__init__.py, email/alert.py, prospect_leads.py).
+  Tests 11 to 13 (D1, D2a, D2b) shown to the developer and frozen on 2026-12-08T14:27:44+01:00 ("implémente"). New sha256:
+  test_leads_prospection_track.py 9b431a6a057e8ff381c9f4b68d8f22bd0a058b3194f4e2979392e594b23cdde0,
+  fakes.py afa3d4000e11904834b1456f32aec1b9825dafbff6a6023fb33dbf06dff10b72.
+
+gate.code 3a, second pass (2026-12-08T19:31:25+01:00):
+- **D1** (Plannotator note on `track_file._identity`, why not key the merge on the email only):
+  option 1, the merge key stays the whole set of expected fields. The track keeps every source
+  row: rows with an empty email (slice 5) and rows sharing an email stay distinct. "One send per
+  address" is enforced in 3b by a separate check on the normalized email before sending.
+- Accepted with the side effect: a 403 rate limit on the source download is now retried.
+- **gate.code 3a: validated** ("validé").

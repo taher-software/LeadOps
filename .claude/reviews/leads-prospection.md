@@ -495,3 +495,153 @@ Suggestion:  update the two sentences when finding 2 is settled.
   not reviewed for content.
 
 Nothing was blocked, no code was modified.
+
+---
+
+# Slice 3a, track: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `f380b71` (diff against
+`main` + untracked files), limited to slice 3a. Units observed: `async.drive_track`,
+`async.track_file`, `async.alert`, `async.track_send`. Inputs: BOM (Contract slice 3, Slices
+3a/3b, A1 to A4, 3a precisions, name-conflict paragraph, gate.tests 3a), frozen
+`tests/acceptance/test_leads_prospection_track.py` and `tests/fakes.py` (sha256 checked: both
+match the BOM), suite run here once: **130 passed**.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/async_jobs/track_file.py:88` (`parse`) | Reads the only record of who was emailed, which is then rewritten in full. One stray `"` merges every following row into a single cell, and the rewrite makes that permanent (finding 1). |
+| 2 | `backend/src/app/gcp/drive.py:403` + `async_jobs/prospect_leads.py:195,290-297` | A 403 on update is treated as transient after the emails went out: redelivered for days, with no alert (finding 2). |
+| 3 | `backend/src/app/async_jobs/prospect_leads.py:143-201` | Order of read track, send, write track, raw_leads, marker. This order is what makes retries safe. |
+| 4 | `backend/src/app/email/alert.py:113-138` | The function must never raise. It is sent once per job. |
+
+Behaviors no frozen test covers: an update refused by Drive (403/404) in the handler; a track
+file with an unclosed quote; a create whose answer is lost (duplicate file); the alert itself
+failing (only technical tests); the order track write, then `raw_leads`, then the marker on a retry.
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 2 | 1 | 4 | **63** / 100 |
+
+## Findings
+
+| # | Severity | Location | Issue | Suggested fix |
+|---|---|---|---|---|
+| 1 | blocking | `async_jobs/track_file.py:88` | `csv.DictReader` in its default (non-strict) mode accepts an unclosed quote and reads up to the end of the file as one value. Checked: `a@x.tn,"Hotel Le Palace,yes` followed by 2 rows gives **1** row. Rows `b@`, `c@` are now inside the `denomination` of row 1, and `write(merge(...))` uploads that, so they are gone from the `email` / `sent` columns for good. In 3b they would be emailed again. The cause is a manual edit in a text editor, the path the contract invites (`interested` / `validated` filled by hand). | Pass `strict=True` to `csv.DictReader` (checked: it raises `csv.Error: unexpected end of data` and `',' expected after '"'`, which are already mapped to `TrackFileUnreadable`, so the job stops and alerts without writing). Add a technical test for it. |
+| 2 | blocking | `gcp/drive.py:403`, `async_jobs/prospect_leads.py:195` | Drive answers `update` with 403 when the track file is shared to the user as a viewer, or when storage is full (`storageQuotaExceeded`). That 403 is permanent, but it is raised after the batch was sent and retried as transient: 3 attempts, then 503, then Pub/Sub redelivers for up to 7 days by default. Each delivery sends the 50 emails again. Resend drops them only within 24 h of the key, so after that every redelivery is a real duplicate send. No alert, and the file stays `running`. The same file is readable (download OK), so `_read_track` does not catch it. See the diagram below. | (a) Before any send, ask for `files(id, capabilities/canEdit)` in `_find_files` and raise a functional `TrackFileUnreadable`-like error (stop + alert, nothing sent) when `canEdit` is false. (b) On a 403 at the final update, stop as functional (`failed`, `index` unchanged, alert). A relaunch can resend at most 50 emails once, not without limit. Keep 404 transient (point 2 below). |
+| 3 | warning | `async_jobs/prospect_leads.py:295` (create path), `gcp/drive.py` `_upload` | Duplicate track file: (i) the SDK's `num_retries` re-sends the create after a 5xx even when Drive had already created the file; (ii) the create succeeds and `_save_progress` fails, and the retry's search might not show the new file yet (Drive search indexing is not guaranteed immediate; not observed here). The next run stops on a name conflict. The outcome is safe by A4 (stop, alert "merge, never delete both"), but it needs a person to fix it. | Accept as designed and record it in the BOM as a C item. To close it: get an id with `files.generateIds` before the create, store it (for example in `raw_leads`), and create with that id. A repeated create then gets a 409 instead of a second file. |
+| 4 | info | `gcp/drive.py:257` (`find_file`), BOM Contract slice 3 | The BOM contract still names `find_file(name, folder_id=None) -> str | None`. The code adds `find_files`, which the handler uses, and keeps `find_file`, which returns "the oldest". The developer refused that rule on 2026-12-08. It is only used by technical tests. | Remove `find_file` (and its tests), or keep it but update the BOM contract to `find_files -> list[str]`, so the refused rule cannot come back. |
+| 5 | info | `email/alert.py` + `prospect_leads.py:193` | `SENDER_CONFIG` alert goes through the same `EmailSender`. When the key or sender is wrong (the common cause), the alert fails too and is only logged. The BOM accepts this ("the alert itself failing: logged"), but the operator should know. | Say it in `.env.example` / README: for a sender failure, the log `Admin alert not sent` is the signal. No code change in 3a. |
+| 6 | info | `async_jobs/track_file.py:151` (`write`) | Opening the track file in a spreadsheet. (a) Formulas: values from the source (`denomination`, `url`, `telephone` such as `+216 ...`) starting with `=`, `+`, `-`, `@` can run as formulas in Excel or Sheets. This adds no new exposure (the source file holds the same values). Escaping them would change the values and break the identity used by `merge` and the phone numbers. (b) Writing without a BOM: Excel shows accents wrongly, and "Save as CSV" writes ANSI, so the next run stops with `TrackFileUnreadable` (safe, alerted). Leading zeros or `+216` changed by a spreadsheet change the identity, so the row is appended again; 3b still matches on `email`. (c) To check on real Drive: "Open with Google Sheets" may create a second file with the same name, which leads to a name conflict. | No code change. Decide and document how to edit the file by hand (Drive "Manage versions" upload, or Excel "CSV UTF-8"). Record (a) as a C item. Mention (c) in the README once checked. |
+| 7 | info | `async_jobs/track_file.py:128` (`merge`) | `merge` already implements the 3b rule "not appended twice, `sent` only empty to `yes`". The 3b tests on that rule would be green on the first run, so they cannot "fail for the right reason". | Tell `test.<3b>`: those tests are regression tests. Write them as such, or limit the 3b red tests to "not sent" (already emailed, earlier in batch) and A2. |
+
+### Finding 2, a 403 on update makes repeated sends
+
+```text
+ PubSub        handler            Drive               Resend
+   |  deliver     |                 |                    |
+   |------------->| find + download |                    |
+   |              |---------------->| 200 (viewer can read)
+   |              | send 50 (key=sha256(addr))           |
+   |              |------------------------------------->| 50 sent
+   |              | update(track)   |                    |
+   |              |---------------->| 403 (viewer / quota)
+   |              | backoff x3: same sends -> deduped (<24h), same 403
+   |<-- 503 ------|                 |                    |
+   |  ... redeliver (push backoff, up to 7 days) ...     |
+   |------------->| send 50         |                    |
+   |              |------------------------------------->| key older than 24h:
+   |              |                 |                    | 50 SENT AGAIN
+   |              | update -> 403 -> 503, repeat ...     |
+```
+
+### Finding 1, an unclosed quote is rewritten as permanent loss
+
+```text
+ operator           Drive (track)              handler
+   | edits row 1 in a text editor: `"Hotel Le Palace` (no closing quote)
+   |-------------------->|                        |
+   |                     |<-- download -----------|
+   |                     |   parse(): 1 row (rows 2..n inside `denomination`)
+   |                     |<-- update(write(merge)) |  file rewritten: rows 2..n
+   |                     |                        |  no longer in email/sent
+   |                (3b) next batch: addresses of rows 2..n "never emailed" -> sent again
+```
+
+## Build points raised, assessed
+
+1. **Drive 404/403 on track download raises `TrackFileUnreadable`.** Agreed. It is functional
+   (stop, alert, nothing sent, file untouched), the same as the source file in 2a. Drive's
+   rate-limit 403s (`userRateLimitExceeded`) are retried first inside the SDK, so only one
+   that persists stops the file, and a relaunch is enough. No finding.
+2. **Drive 404/403 on update is treated as transient; the retry creates a new file.** For
+   **404** (file deleted between the search and the write) this is correct: the retry finds no
+   file and creates one with this batch only. Losing the history is the human deletion of A4
+   (C item). For **403** it is wrong: see finding 2 (blocking).
+3. **Upload succeeded but the answer was lost, or `_save_progress` failed: a second file.**
+   This is real and lands on the name-conflict stop with its alert. The order itself is right:
+
+```text
+ handler           Drive(track)        Firestore            Resend
+   | send batch ------------------------------------------>| accepted
+   | create/update -->| OK                                  |
+   | save raw_leads --------------->| FAILS (transient)     |
+   | retry: find + download ->| sees the rows (or not yet: finding 3)
+   | send batch again (same keys) ----------------------->| deduped (<24h)
+   | merge: same identity, not appended; sent stays yes   |
+   | update -->| OK  | save raw_leads -->| OK | marker -->| OK
+```
+
+   The track file is written before `raw_leads` and the marker. A retry therefore always reads
+   a record that covers what was sent, and the merge does not append a row twice. In 3b, the
+   retry will count those addresses in `not_sent`, so its answer under-counts `sent`. The
+   answer is not stored, so this is acceptable. Finding 3 (warning).
+4. **The alert text is in French.** This is not a finding. It is product content for the French-speaking
+   operator, like the invitation. Code, comments and docstrings stay in English. **`merge()`
+   already implements the 3b "no double append" rule:** it matches contract step 4. The effect
+   on the 3b tests is finding 7.
+
+## Checked, no finding
+
+- **No lead address in logs or alerts.** Drive logs folder id + count (`_find_files`) and file
+  id + size (`_update`). The handler logs job id, type, error type and counts. The alert logs
+  job id, file id, reason and error type. Error messages (`TrackFileUnreadable`,
+  `TrackFileConflict`, source refusals) carry column names, counts and file names only. The
+  alert `detail` is `str(error)` of those, HTML-escaped. The decode error is raised outside the
+  `except` so no part of the file is chained.
+- **Alert never raises, sent once per job.** `send_admin_alert` catches everything. Unset
+  `ADMIN_EMAIL` gives a warning log. It is called only from `_stop`, after `_mark_failed`: a
+  failed `failed` write retries before any alert, and a redelivery sees the file not `running`.
+  The key is `sha256("alert:{job_id}")` and the body is deterministic per job, so there is no
+  409 for a reused key with a different body. A relaunch is a new job and gets a new alert, as
+  intended.
+- **Drive query escaping.** `_quote` escapes `\` then `'`, as Drive's query syntax requires.
+  The name is a constant and the folder comes from settings. The search is `trashed = false`,
+  in one folder, paged (100), ordered by `createdTime`. Same folder as `upload`.
+- **The track file is never overwritten on a failure path.** Unreadable, conflict, source
+  refused or sender misconfigured all return through `_stop` before `_write_track`. A transient
+  error during sending propagates before the write. Writing on an early stop is A2, which is 3b.
+- **Contract.** Columns and order, empty missing fields, source extra columns dropped, `sent` =
+  `yes` or empty, manual edits kept, file updated in place (same id), UTF-8 without BOM as
+  `text/csv`, folder or else root, answer `data {file_id, sent, not_sent}` unchanged. Settings:
+  `ADMIN_EMAIL` is in `core/config.py` and `.env.example`, optional. No new dependency. No
+  Google SDK outside `gcp/`. No factory vocabulary in the code docs.
+- **2a/2b rules kept.** Marker checked first. `raw_leads` written once at the end. Email key and
+  pacing unchanged. `EmailConfigError` still stops with `index` unchanged. The 2a/2b frozen
+  tests are unchanged (hashes in BOM) and green. A header-only source now reads the track file
+  first (and creates a header-only one when none exists). This follows the contract ("before
+  the batch") and is harmless.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- No real Drive or Resend call. The 403 reasons on update, whether Drive search shows a new file
+  at once, and the Google Sheets behavior (6c) come from documentation and reading, not from a
+  run.
+- The red run of the 3a frozen tests is not available to this review. The suite was run once
+  here (130 passed); the second run is the build agents' run.
+
+Nothing was blocked, no code was modified.

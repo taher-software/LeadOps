@@ -10,9 +10,14 @@ Behavior:
        whose `raw_leads/{file_id}` is not `running`, is answered `data {file_id}`, nothing done.
     2. Downloads the CSV from Drive and reads it (UTF-8, BOM accepted, comma separated, `email`
        and `denomination` columns required). Row 1 is the first data row.
-    3. Batch: rows `index` to `index + 49` (`index` of `raw_leads`). Every row of the batch counts
+    3. Reads the track file `track_prospection.csv` (see `track_file`), searched by name, not
+       trashed, in the Drive folder `DRIVE_FOLDER_ID`, else the root of My Drive: none yet, the
+       track starts empty; one, the account must be able to edit it (`capabilities/canEdit`),
+       then it is downloaded and parsed strictly; two or more, the file is stopped (name
+       conflict). Nothing is emailed before the track file is read.
+    4. Batch: rows `index` to `index + 49` (`index` of `raw_leads`). Every row of the batch counts
        in the 50, whether an email is sent or not.
-    4. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
+    5. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
        exactly one `@`, any whitespace (tab and non-breaking space included), `,`, `;` or `/`,
        nothing before the `@`, no `.` in the domain, or a domain starting or ending with `.`) is
        not sent. Otherwise the invitation is sent with the idempotency key of the address; an
@@ -20,24 +25,38 @@ Behavior:
        send calls are spaced by `EMAIL_SEND_INTERVAL_SECONDS` (default 0.6 s; none before the
        first call, none for a row skipped without calling the provider): Resend allows about 2
        requests per second by default, and a rate-limit answer is a transient error that
-       restarts the batch from its first row.
-    5. `raw_leads`: `index` = first row not processed, `updated_at`; `completed` when no row is
+       restarts the batch from its first row. Every row of the batch, sent or not, gives a track
+       row (`sent` = `yes` when the provider accepted the email, empty otherwise).
+    6. Writes the track file: the rows already in it, kept as they are (manual edits included),
+       merged with the rows of the batch; the existing file is updated in place, or a new one is
+       created in the folder of step 3.
+    7. `raw_leads`: `index` = first row not processed, `updated_at`; `completed` when no row is
        left (a header-only file included), otherwise still `running`.
-    6. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
+    8. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
        the rows of the batch with no accepted email.
 
 Idempotency: the job key is `job_id` (completion marker, checked first). The email key is the
 sha256 of the normalized address: a retry sends the batch again with the same keys and bodies,
 and the provider answers the emails already accepted without sending them twice (24 h window).
 `raw_leads` is only written at the end of the batch, so a retry restarts from the same `index`.
+The track file is written before `raw_leads`: a retry reads it back, and the merge does not append
+a row already there (same expected fields), so it is written once per lead.
 
 Failure modes:
-    - Functional (no retry): invalid payload; file refused by Drive or not a valid CSV; email
-      sender misconfigured (`EmailConfigError`: a missing setting, a rejected key or sender), which
-      stops the batch. The file is marked `failed` (`index` unchanged), so that it can be
-      corrected and launched again.
-    - Transient (any other error: Drive, Firestore, provider outage, rate limit, timeout, a failed
-      write of `failed` included): 3 attempts.
+    - Functional (no retry): invalid payload; file refused by Drive or not a valid CSV; track file
+      unreadable (refused by Drive, empty, not UTF-8, a malformed CSV such as an unclosed quote,
+      no `email` or `sent` column), not editable by the Drive account (`canEdit` false), or in
+      conflict (several files with its name), all found before any email and leaving every
+      track file untouched; email sender misconfigured (`EmailConfigError`: a missing setting, a
+      rejected key or sender), which stops the batch; the final write of the track file refused
+      by Drive with a 403 (read-only file, storage full), after the batch was sent: its emails
+      are not tracked, and a relaunch sends them again with the same keys (not delivered twice
+      within the provider's 24 h window). The file is marked `failed` (`index` unchanged), so
+      that it can be corrected and launched again, then an alert is emailed to `ADMIN_EMAIL`
+      (`send_admin_alert`: never raises, logged only when the setting is unset or the send fails;
+      idempotency key from `job_id`).
+    - Transient (any other error: Drive, a track file update answered 404 included, Firestore,
+      provider outage, rate limit, timeout, a failed write of `failed` included): 3 attempts.
     - Exhausted: returns None, the file stays `running` at the same `index` and the message is
       redelivered.
 
@@ -57,12 +76,14 @@ from pydantic import ValidationError
 
 from ..core.config import get_settings
 from ..email import (
+    AlertReason,
     EmailConfigError,
     EmailRefusedError,
     build_invitation,
     get_email_sender,
     idempotency_key,
     normalize_address,
+    send_admin_alert,
 )
 from ..gcp import AlreadyExists, DriveFileError, get_async_drive_client, get_async_firestore_client
 from ..globals.enum import Collection, Status
@@ -72,6 +93,18 @@ from ..globals.job_run import JobRun, JobRunStatus
 from ..globals.raw_leads import RawLeads, RawLeadsStatus
 from ..globals.response import ApiResponse
 from .payloads import ProspectLeadsPayload
+from .track_file import (
+    TRACK_FILE_NAME,
+    TRACK_MIME_TYPE,
+    TrackFileConflict,
+    TrackFileNotWritable,
+    TrackFileUnreadable,
+    TrackRow,
+    merge,
+    parse,
+    track_row,
+    write,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +125,19 @@ BATCH_SIZE = 50
 # Separators that never appear in a usable address (often several addresses in one cell).
 # Whitespace of any kind is refused separately, with str.isspace.
 FORBIDDEN_ADDRESS_CHARACTERS = frozenset(",;/")
+
+# Alert reason of a failure found while reading the track file.
+_ALERT_REASONS: dict[type[FunctionalJobError], AlertReason] = {
+    TrackFileUnreadable: AlertReason.TRACK_FILE_UNREADABLE,
+    TrackFileConflict: AlertReason.TRACK_FILE_CONFLICT,
+    TrackFileNotWritable: AlertReason.TRACK_FILE_NOT_WRITABLE,
+}
+
+# Message of a track file that Drive refuses to show or to download.
+_TRACK_REFUSED = (
+    "Drive refused the track file: it is not visible, access is denied, a quota is reached, or "
+    "it is not a downloadable file (such as a Google Sheet)"
+)
 
 # One row of the CSV: every column of COLUMNS, None when the file does not have it.
 type Lead = dict[str, str | None]
@@ -126,28 +172,45 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
     except FunctionalJobError as e:
         refusal = e
     if refusal is not None:
-        await _mark_failed(raw_leads)
-        return _failed(job, type(refusal).__name__, str(refusal))
+        return await _stop(job, raw_leads, refusal, AlertReason.SOURCE_FILE_REFUSED)
+
+    track_id: str | None = None
+    track_rows: list[TrackRow] = []
+    try:
+        track_id, track_rows = await _read_track()
+    except FunctionalJobError as e:
+        refusal = e
+    if refusal is not None:
+        return await _stop(job, raw_leads, refusal, _ALERT_REASONS[type(refusal)])
 
     first = raw_leads.index
     batch = leads[first - 1 : first - 1 + BATCH_SIZE]
     interval = get_settings().email_send_interval_seconds
     sent = 0
     called = False
+    new_rows: list[TrackRow] = []
     try:
         for lead in batch:
             address = normalize_address(lead["email"] or "")
-            if not _is_valid_address(address):
-                continue
-            if called:
-                await asyncio.sleep(interval)  # Stays under the provider's rate limit.
-            called = True
-            sent += await _send_invitation(address)
+            accepted = False
+            if _is_valid_address(address):
+                if called:
+                    await asyncio.sleep(interval)  # Stays under the provider's rate limit.
+                called = True
+                accepted = await _send_invitation(address)
+            sent += int(accepted)
+            new_rows.append(track_row(lead, sent=accepted))
     except EmailConfigError as e:
         refusal = e
     if refusal is not None:
-        await _mark_failed(raw_leads)
-        return _failed(job, type(refusal).__name__, str(refusal))
+        return await _stop(job, raw_leads, refusal, AlertReason.SENDER_CONFIG)
+
+    try:
+        await _write_track(track_id, merge(track_rows, new_rows))
+    except TrackFileNotWritable as e:
+        refusal = e
+    if refusal is not None:
+        return await _stop(job, raw_leads, refusal, AlertReason.TRACK_FILE_NOT_WRITABLE)
 
     next_index = first + len(batch)
     await _save_progress(raw_leads, next_index, completed=next_index > len(leads))
@@ -217,6 +280,64 @@ def _is_valid_address(address: str) -> bool:
     return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
 
 
+async def _read_track() -> tuple[str | None, list[TrackRow]]:
+    """Find and read the track file in the configured Drive folder (else the root).
+
+    Returns:
+        The track file id and its rows; (None, []) when there is none yet.
+
+    Raises:
+        TrackFileConflict: If several files bear its name (none of them is read).
+        TrackFileNotWritable: If the Drive account cannot edit it.
+        TrackFileUnreadable: If Drive refuses its capabilities or its download, or it cannot be
+            parsed.
+    """
+    drive = get_async_drive_client()
+    found = await drive.find_files(TRACK_FILE_NAME)
+    if len(found) > 1:
+        raise TrackFileConflict(len(found))
+    if not found:
+        return None, []
+    try:
+        can_edit = await drive.can_edit(found[0])
+    except DriveFileError:
+        raise TrackFileUnreadable(_TRACK_REFUSED) from None
+    if not can_edit:
+        raise TrackFileNotWritable(
+            "The Drive account cannot edit the track file: it is shared with it as read-only. "
+            "Give it edit rights"
+        )
+    try:
+        content = await drive.download(found[0])
+    except DriveFileError:
+        raise TrackFileUnreadable(_TRACK_REFUSED) from None
+    return found[0], parse(content)
+
+
+async def _write_track(track_id: str | None, rows: list[TrackRow]) -> None:
+    """Replace the content of the track file, or create it in the configured folder.
+
+    Raises:
+        TrackFileNotWritable: If Drive answers 403 (no edit right, storage full). A 404 on the
+            update (file deleted meanwhile) stays a transient `DriveFileError`: the retry
+            searches again.
+    """
+    content = write(rows)
+    drive = get_async_drive_client()
+    try:
+        if track_id is None:
+            await drive.upload(content, TRACK_FILE_NAME, mime_type=TRACK_MIME_TYPE)
+        else:
+            await drive.update(track_id, content, TRACK_MIME_TYPE)
+    except DriveFileError as e:
+        if e.status_code != 403:
+            raise
+        raise TrackFileNotWritable(
+            "Drive refused to write the track file after the batch was sent (no edit right, or "
+            "storage full): the emails of this batch are not tracked"
+        ) from None
+
+
 async def _send_invitation(address: str) -> bool:
     """Send the invitation to a normalized, valid address; return whether it was accepted.
 
@@ -270,6 +391,17 @@ async def _mark_done(job: JobMessage) -> None:
         )
     except AlreadyExists:
         pass  # Stored by a duplicate delivery running at the same time.
+
+
+async def _stop(
+    job: JobMessage, raw_leads: RawLeads, error: FunctionalJobError, reason: AlertReason
+) -> ApiResponse:
+    """Mark the file failed, alert the admin (never raises), answer FAILED without retry."""
+    await _mark_failed(raw_leads)
+    await send_admin_alert(
+        file_id=raw_leads.file_id, reason=reason, job_id=job.job_id, detail=str(error)
+    )
+    return _failed(job, type(error).__name__, str(error))
 
 
 def _failed(job: JobMessage, error_type: str, message: str) -> ApiResponse:

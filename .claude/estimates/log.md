@@ -34,3 +34,16 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 2b send | tests review | developer | 2026-12-07T18:48:42+01:00 | 2026-12-07T19:41:39+01:00 | ? | 1 |
 | leads-prospection | 2b send | code corrections | agents | 2026-12-07T19:41:39+01:00 | 2026-12-07T19:42:26+01:00 | ? | 2 |
 | leads-prospection | 2b send | code review | developer | 2026-12-07T19:42:26+01:00 | 2026-12-07T19:45:31+01:00 | ? | 2 |
+| leads-prospection | 3 track | contract | agents | 2026-12-07T19:51:13+01:00 | 2026-12-07T19:52:22+01:00 | ? | 0 |
+| leads-prospection | 3 track | triage answers | developer | 2026-12-07T19:52:22+01:00 | 2026-12-08T11:09:37+01:00 | ? | 0 |
+| leads-prospection | 3a track | tests written | agents | 2026-12-08T11:09:37+01:00 | 2026-12-08T11:13:54+01:00 | ? | 0 |
+| leads-prospection | 3a track | tests review | developer | 2026-12-08T11:13:54+01:00 | 2026-12-08T12:38:20+01:00 | ? | 0 |
+| leads-prospection | 3a track | test corrections | agents | 2026-12-08T12:38:20+01:00 | 2026-12-08T12:40:26+01:00 | ? | 1 |
+| leads-prospection | 3a track | tests review | developer | 2026-12-08T12:40:26+01:00 | 2026-12-08T13:28:56+01:00 | ? | 1 |
+| leads-prospection | 3a track | implementation | agents | 2026-12-08T13:28:56+01:00 | 2026-12-08T13:34:45+01:00 | ? | 0 |
+| leads-prospection | 3a track | cross-cutting review | agents | 2026-12-08T13:34:45+01:00 | 2026-12-08T13:38:00+01:00 | ? | 0 |
+| leads-prospection | 3a track | code review | developer | 2026-12-08T13:38:00+01:00 | 2026-12-08T14:17:45+01:00 | ? | 0 |
+| leads-prospection | 3a track | test corrections | agents | 2026-12-08T14:17:45+01:00 | 2026-12-08T14:19:30+01:00 | ? | 1 |
+| leads-prospection | 3a track | tests review | developer | 2026-12-08T14:19:30+01:00 | 2026-12-08T14:27:44+01:00 | ? | 1 |
+| leads-prospection | 3a track | code corrections | agents | 2026-12-08T14:27:44+01:00 | 2026-12-08T14:30:43+01:00 | ? | 1 |
+| leads-prospection | 3a track | code review | developer | 2026-12-08T14:30:43+01:00 | 2026-12-08T19:31:25+01:00 | ? | 1 |

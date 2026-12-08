@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # Seconds to wait between two emails sent in a batch. Resend allows about 2 requests per
     # second by default, and a rate-limit answer makes the whole batch start again.
     email_send_interval_seconds: float = Field(default=0.6, ge=0)
+    # Address that receives an alert when a leads file is stopped as failed (optional: unset,
+    # the failure is only logged). Sent through the same Resend sender as the invitations.
+    admin_email: str | None = None
 
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"
