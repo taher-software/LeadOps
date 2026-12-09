@@ -408,3 +408,35 @@ class FakeResend:
         response._content = json.dumps(body).encode()
         response.headers = CaseInsensitiveDict({"content-type": "application/json"})
         return response
+
+
+from google.cloud import tasks_v2  # noqa: E402  (appended with the Cloud Tasks fake, slice 4a)
+
+
+class FakeCloudTasks:
+    """The Cloud Tasks queue, answered below the SDK client that app/gcp/cloud_tasks builds.
+
+    `tasks`: the tasks in the queue, by name, one per name (a second create with the same name is
+    answered `AlreadyExists`, which the wrapper reads as "already enqueued"); each is a dict with
+    `url`, `schedule_time` (aware UTC, or None) and `body` (the JSON body, decoded).
+    `requests`: the name of every create request received, refused ones included.
+    `down`: every create request is answered 503.
+    """
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.requests: list[str] = []
+        self.down = False
+
+    def create(self, task: tasks_v2.Task) -> tasks_v2.Task:
+        self.requests.append(task.name)
+        if self.down:
+            raise exceptions.ServiceUnavailable("Cloud Tasks is down")
+        if task.name in self.tasks:
+            raise exceptions.AlreadyExists(f"task {task.name} already exists")
+        self.tasks[task.name] = {
+            "url": task.http_request.url,
+            "schedule_time": task.schedule_time if "schedule_time" in task else None,
+            "body": json.loads(task.http_request.body),
+        }
+        return tasks_v2.Task(name=task.name)

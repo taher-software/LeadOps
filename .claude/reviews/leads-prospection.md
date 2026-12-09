@@ -794,3 +794,173 @@ Earlier slices' tests are green. Full type hints on the new functions.
   an assumption about provider behavior, not a measurement.
 
 Nothing was blocked, no code was modified.
+
+---
+
+# Slice 4a, daily: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `53b3296` (diff against
+HEAD + untracked files), limited to slice 4a. Unit observed: `async.daily`. Files:
+`backend/src/app/core/clock.py` (new), `backend/src/app/globals/raw_leads.py`,
+`backend/src/app/async_jobs/prospect_leads.py`,
+`backend/tests/async_jobs/test_prospect_leads_next_working_day.py` (new technical test); read
+only: `backend/tests/acceptance/test_leads_prospection_daily.py`, the `FakeCloudTasks` /
+`cloud_tasks` additions in `tests/fakes.py` and `tests/conftest.py`. Also read, unchanged:
+`gcp/cloud_tasks.py`, `routers/leads/services.py`, `globals/job_message.py`. Inputs: BOM
+("Slice 4, continue": contract Next batch + Daily cap, triage, units 4a, gate.tests 4a note).
+Frozen sha256 checked: daily `3b350072…5ab5`, fakes `13d023d3…8059`, conftest `2595e7e7…d1ba`,
+and launch, receive, send, track, no_duplicate, pytest.ini all match the BOM. Full suite run
+here: **169 passed**; slice tests run a second time: 14 passed.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/async_jobs/prospect_leads.py:218-224, 281-288` | The cap check and the order `raw_leads` → enqueue → marker: every retry and redelivery relies on it. Nothing checks the weekday before sending (finding 1). |
+| 2 | `backend/src/app/async_jobs/prospect_leads.py:304-336` | `_rows_processed_on`, `_next_working_day`, `_enqueue_next_batch`: the task id and schedule time that keep one chain per file. |
+| 3 | `backend/src/app/async_jobs/prospect_leads.py:170` | `ZoneInfo("Africa/Tunis")` built at import, with no `tzdata` in the requirements (finding 2). |
+| 4 | `backend/src/app/globals/raw_leads.py:14-49` | `exclude_if` on the two new fields; how they stay absent on new documents. |
+
+Behaviors no frozen test covers: a batch on a Saturday or Sunday (launch, relaunch, or a Friday
+message redelivered after midnight; finding 1); an enqueue failure on the cap-reached path
+(same 503 path, by reading); Saturday/Sunday → Monday and the year end (technical test only);
+a missing tz database (finding 2); the real Cloud Tasks `AlreadyExists` (the fake mimics it).
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 0 | 2 | 2 | **92** / 100 |
+
+## Findings
+
+### 1. A batch is sent on Saturday or Sunday
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:218-224 (no weekday check)
+Severity:    warning
+Description: The goal of the slice is "50 rows per working day", but the job sends whenever it
+             is delivered. Only the scheduling skips the weekend. Three ways to send on a
+             weekend day:
+             - a launch or a relaunch on Saturday or Sunday: the first batch is sent at once (the
+               contract only states the case "a launch on a working day");
+             - a Friday message whose enqueue keeps failing, or whose marker was lost, redelivered
+               after midnight in Tunis: batch_date is Friday, so rows_today is 0 on Saturday and
+               50 more rows are sent, then the Monday task sends 50 more;
+             - a Cloud Tasks retry of a Friday task that spills past midnight.
+             No address is emailed twice and the daily cap still holds, so this is a gap in the
+             contract, not a cap breach.
+Suggestion:  Decision for the developer at gate.code. Either (a) accept it and write it in the
+             module docstring ("a delivery on a non-working day sends its batch at once"), or
+             (b) on a non-working day take the cap-reached path: enqueue the next working day,
+             store the marker, answer {sent: 0, not_sent: 0}. Option (b) delays a weekend launch
+             to Monday 09:00, and needs a frozen test, since 4a's tests are frozen.
+```
+
+### 2. The time zone comes from the OS, loaded at import
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:170 (TUNIS = ZoneInfo("Africa/Tunis"))
+Severity:    warning
+Description: zoneinfo reads the system tz database, or the `tzdata` package when it is
+             installed. `tzdata` is not in requirements.txt, and the repo has no Dockerfile or
+             deploy config, so the production image is unknown. On an image with no
+             /usr/share/zoneinfo (minimal or distroless bases), ZoneInfoNotFoundError is raised
+             when the module is imported. async_jobs/registry.py imports prospect_leads, so the
+             worker routes, and so the app, fail to start. The tests pass here only because
+             this machine has the system tz database.
+Suggestion:  The BOM fixes the day as "UTC+1, no daylight saving". Use
+             `TUNIS = timezone(timedelta(hours=1), "Africa/Tunis")`. It has no dependency and
+             gives the same result for the cap and for `schedule_time`. Adding `tzdata` to the
+             requirements would also work, but it is a new dependency, so it is an A item for
+             the developer.
+```
+
+### 3. A Cloud Tasks configuration error is retried as an outage, with no alert
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:286-287, 221 (_enqueue_next_batch)
+Severity:    info
+Description: A missing CLOUD_TASKS_* setting (RuntimeError from the getter), a queue that does
+             not exist (NotFound) or a missing grant (PermissionDenied) is retried like a
+             transient error after raw_leads is written. The job answers 503 again and again
+             with no admin alert, and Pub/Sub redelivers. The file still advances 50 rows a day
+             through the redeliveries, then stops silently once the message expires (7 days).
+             This follows A1 (enqueue failure = transient, decided), so it is not a defect. The
+             only trace is the wrapper's error log.
+Suggestion:  Put the queue, the settings and the IAM grants in the 4b README "first real run"
+             checklist. If the developer wants it, a later decision could alert the admin on a
+             configuration error, as EmailConfigError already does.
+```
+
+### 4. The two new fields are looser than their description
+
+```text
+Location:    backend/src/app/globals/raw_leads.py:31-49
+Severity:    info
+Description: rows_today is described as "0 to 50" but only has ge=0. batch_date is described
+             as `YYYY-MM-DD` but accepts any string, and a malformed value silently resets the
+             cap (_rows_processed_on compares strings).
+Suggestion:  Add le=50 to rows_today and pattern=r"^\d{4}-\d{2}-\d{2}$" to batch_date. Every
+             value written so far already fits both.
+```
+
+## Points checked, no finding
+
+- **Cap under retries and partial batches.** batch = min(50, 50 − rows_today). When the file is
+  not completed, rows_today + len(batch) is therefore always 50 after `_save_progress`, so every
+  retry or redelivery after an enqueue failure hits the cap path. Early stops (A2: sender
+  configuration, outage) never write `rows_today`. That is still correct: `index` does not move,
+  the next attempt works through the same rows, the track skips the ones already emailed, and
+  no more than 50 distinct rows are processed a day.
+- **Crash points** (batch → track → raw_leads → enqueue → marker):
+
+  | crash after | left behind | next delivery (same day) |
+  |---|---|---|
+  | sends | nothing written | same rows; provider keys dedupe (existing) |
+  | track | track `yes` rows | same rows; tracked addresses skipped |
+  | raw_leads | rows_today 50, no task | cap path: enqueue, marker, sent 0 |
+  | enqueue | task exists | cap path: `AlreadyExists` → enqueued, marker |
+  | marker | done | ignored |
+
+  A redelivery after midnight in Tunis sends the new day's batch early. Frozen test "new day"
+  intends this, and the 09:00 task then finds the cap reached.
+- **Task id and schedule.** `prospect-{file_id}-{next working day}`. 09:00 Tunis is 08:00 UTC,
+  passed aware. Friday, Saturday and Sunday give Monday. The year end (31/12/2026 → 01/01/2027)
+  is covered by the technical test. The id is always for a future day, so its task is still
+  pending when a same-day duplicate arrives. The ~1 h name reservation after execution is never
+  relied on.
+- **`AlreadyExists` in the wrapper.** It is caught in both the sync and async modes and answered
+  as the existing name. Other errors are logged and re-raised. The log holds only the hashed
+  task name and the dispatch time.
+- **Successor `JobMessage`.** It has the job type, a payload with only `{file_id}`, a new
+  `job_id` and `created_at` from the clock. It is sent as a flat JSON body to `/cloud_task`.
+  When a retry is answered `AlreadyExists`, the first body stays, which is harmless.
+- **`exclude_if` and update paths.** pydantic 2.14.4 is pinned. Every other write of `raw_leads`
+  uses `update()` with `include={"status", "updated_at"}`: `_mark_failed` in the handler, and
+  `_set_status` / `_mark_failed` in `routers/leads/services.py`. So `batch_date` and
+  `rows_today` are never dropped or reset. A new document from `_register_launch` leaves them
+  out.
+- **Relaunch the same day.** The fields survive a failure and a relaunch, so the cap is shared.
+  A file can only become failed on a day with no successful batch, so a relaunch never gets a
+  second 50 rows.
+- **Clock.** Every clock read of the job goes through `app.core.clock.now()` (lines 218, 329,
+  499, 514, 524).
+- **Logs.** The cap path logs the job fields only. No address, CSV content or body appears in
+  any new log or answer.
+- **Seams.** No new dependency, setting, collection, JobType or GCP import outside `gcp/`. The
+  docstring matches the behavior. No factory vocabulary in the code docs.
+- **Known, not counted.** Two simultaneous deliveries both read the cap before either writes it.
+  They process the same rows, deduped by the provider keys. The lease is planned for 4b.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- The red run of the 4a frozen tests is not available to this review. The suite was run here:
+  169 passed, then the slice tests a second time (14 passed).
+- No real Cloud Tasks call. The `AlreadyExists` semantics and the ~1 h name reservation come
+  from the wrapper's documentation, not from a measurement.
+- The production image is unknown (no Dockerfile or deploy config in the repo), so finding 2
+  could not be confirmed or ruled out.
+
+Nothing was blocked, no code was modified.

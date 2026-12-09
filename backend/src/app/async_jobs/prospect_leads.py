@@ -1,13 +1,21 @@
 """
 Job `prospect_leads`: email the Azibodin invitation to the next batch of a leads file.
 
-Trigger: `POST /leads/prospection` publishes it to Pub/Sub; Cloud Tasks may deliver it too.
+Trigger: `POST /leads/prospection` publishes it to Pub/Sub (launch, relaunch); each batch that
+leaves rows enqueues the next one through Cloud Tasks (`POST /cloud_task`, step 8).
+
+Day: the calendar day in Africa/Tunis (UTC+1, no daylight saving), read from `app.core.clock.now`.
+Working day: Monday to Friday, no holidays.
 
 Payload: `ProspectLeadsPayload {file_id}`.
 
 Behavior:
     1. A redelivered message whose marker `job_runs/{job_id}` is done, or a message for a file
        whose `raw_leads/{file_id}` is not `running`, is answered `data {file_id}`, nothing done.
+       Daily cap reached (`batch_date` is today and `rows_today` >= 50), or a non-working day
+       (Saturday, Sunday: every delivery, a launch included, waits for Monday 09:00): nothing is
+       read, sent or written to `raw_leads`; the next batch is enqueued (step 8, same task id: no
+       second task), the marker stored, and the answer is `data {file_id, sent: 0, not_sent: 0}`.
     2. Downloads the CSV from Drive and reads it (UTF-8, BOM accepted, comma separated, `email`
        and `denomination` columns required). Row 1 is the first data row.
     3. Reads the track file `track_prospection.csv` (see `track_file`), searched by name, not
@@ -15,8 +23,9 @@ Behavior:
        track starts empty; one, the account must be able to edit it (`capabilities/canEdit`),
        then it is downloaded and parsed strictly; two or more, the file is stopped (name
        conflict). Nothing is emailed before the track file is read.
-    4. Batch: rows `index` to `index + 49` (`index` of `raw_leads`). Every row of the batch counts
-       in the 50, whether an email is sent or not.
+    4. Batch: from row `index` (`index` of `raw_leads`), at most 50 rows, and at most
+       `50 - rows_today` when `batch_date` is today (daily cap: 50 rows per file per day). Every
+       row of the batch counts in the 50, whether an email is sent or not.
     5. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
        exactly one `@`, any whitespace (tab and non-breaking space included), `,`, `;` or `/`,
        nothing before the `@`, no `.` in the domain, or a domain starting or ending with `.`) is
@@ -37,15 +46,24 @@ Behavior:
     6. Writes the track file: the rows already in it, kept as they are (manual edits included),
        merged with the rows of the batch; the existing file is updated in place, or a new one is
        created in the folder of step 3.
-    7. `raw_leads`: `index` = first row not processed, `updated_at`; `completed` when no row is
-       left (a header-only file included), otherwise still `running`.
-    8. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
+    7. `raw_leads`, in one update: `index` = first row not processed, `batch_date` = today,
+       `rows_today` = rows processed today (this batch included), `updated_at`; `completed` when
+       no row is left (a header-only file included), otherwise still `running`.
+    8. File still `running`: enqueues the next batch on Cloud Tasks, a new `prospect_leads` job
+       (same payload, new `job_id`) posted to `/cloud_task` at 09:00 in Tunis on the next working
+       day (Friday, Saturday, Sunday: Monday), task id `prospect-{file_id}-{YYYY-MM-DD}` of that
+       day. A completed or failed file enqueues nothing; a relaunch restarts the chain.
+    9. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
        the rows of the batch with no accepted email.
 
 Idempotency: the job key is `job_id` (completion marker, checked first). The email key is the
 sha256 of the normalized address: a retry sends the batch again with the same keys and bodies,
 and the provider answers the emails already accepted without sending them twice (24 h window).
 `raw_leads` is only written at the end of the batch, so a retry restarts from the same `index`.
+Once written, the daily cap holds: a retry or a redelivery of the same day (enqueue failed, marker
+lost) finds `rows_today` at 50 and sends nothing; it only enqueues again. The next batch's task id
+is the file and the scheduled day: Cloud Tasks keeps one task per id (an id already taken is
+answered as already enqueued), so retries, redeliveries and a same-day relaunch make one chain.
 The track file is written before `raw_leads`, and also when the batch stops early: a retry, a
 redelivery or a relaunch reads it back, emails no address marked sent there, and the merge does
 not append a row already there (same expected fields), so each lead is written once and each
@@ -67,12 +85,14 @@ Failure modes:
       (`send_admin_alert`: never raises, logged only when the setting is unset or the send fails;
       idempotency key from `job_id`).
     - Transient (any other error: Drive, a track file update answered 404 included, Firestore,
-      provider outage, rate limit, timeout, a failed write of `failed` included): 3 attempts.
+      provider outage, rate limit, timeout, a failed write of `failed` included, the enqueue of
+      the next batch refused by Cloud Tasks): 3 attempts. An enqueue failure comes after
+      `raw_leads` is written: the attempts that follow hit the daily cap and only enqueue.
     - Transient during the sends: the rows processed before the failing one are written to the
       track file, then the error is raised again for the retry (those rows are not emailed
       again).
-    - Exhausted: returns None, the file stays `running` at the same `index` and the message is
-      redelivered.
+    - Exhausted: returns None and the message is redelivered; the file stays `running` (at the
+      same `index`, unless only the enqueue failed: then the redelivery enqueues without sending).
 
 Nothing from the CSV (addresses included) nor any email token or body is logged, returned or
 put in an error, except counts.
@@ -82,12 +102,14 @@ import asyncio
 import csv
 import io
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import backoff
 from pydantic import ValidationError
 
+from ..core.clock import now
 from ..core.config import get_settings
 from ..email import (
     AlertReason,
@@ -99,8 +121,14 @@ from ..email import (
     normalize_address,
     send_admin_alert,
 )
-from ..gcp import AlreadyExists, DriveFileError, get_async_drive_client, get_async_firestore_client
-from ..globals.enum import Collection, Status
+from ..gcp import (
+    AlreadyExists,
+    DriveFileError,
+    get_async_cloud_tasks_client,
+    get_async_drive_client,
+    get_async_firestore_client,
+)
+from ..globals.enum import Collection, JobType, Status
 from ..globals.error import Error, FunctionalJobError
 from ..globals.job_message import JobMessage
 from ..globals.job_run import JobRun, JobRunStatus
@@ -137,6 +165,14 @@ COLUMNS = (
 )
 
 BATCH_SIZE = 50
+# Rows of one file processed per calendar day in Tunis, sent or not.
+DAILY_CAP = 50
+# The day of the prospection: Africa/Tunis (UTC+1, no daylight saving).
+TUNIS = ZoneInfo("Africa/Tunis")
+# Local time, in Tunis, at which the next batch of a file is delivered.
+NEXT_BATCH_TIME = time(9, 0)
+# Working days: Monday (0) to Friday (4), no holidays.
+LAST_WORKING_WEEKDAY = 4
 # Separators that never appear in a usable address (often several addresses in one cell).
 # Whitespace of any kind is refused separately, with str.isspace.
 FORBIDDEN_ADDRESS_CHARACTERS = frozenset(",;/")
@@ -180,6 +216,14 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
         logger.info("Job ignored: already done, or file not running", extra=_log_fields(job))
         return ApiResponse(data={"file_id": file_id})
 
+    today = now().astimezone(TUNIS).date()
+    rows_today = _rows_processed_on(raw_leads, today)
+    if rows_today >= DAILY_CAP or not _is_working_day(today):
+        await _enqueue_next_batch(file_id, today)
+        await _mark_done(job)
+        logger.info("Daily cap reached or non-working day, nothing sent", extra=_log_fields(job))
+        return ApiResponse(data={"file_id": file_id, "sent": 0, "not_sent": 0})
+
     refusal: FunctionalJobError | None = None
     leads: list[Lead] = []
     try:
@@ -199,7 +243,7 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
         return await _stop(job, raw_leads, refusal, _ALERT_REASONS[type(refusal)])
 
     first = raw_leads.index
-    batch = leads[first - 1 : first - 1 + BATCH_SIZE]
+    batch = leads[first - 1 : first - 1 + min(BATCH_SIZE, DAILY_CAP - rows_today)]
     interval = get_settings().email_send_interval_seconds
     emailed = _already_emailed(track_rows)
     sent = 0
@@ -236,7 +280,12 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
         return await _stop(job, raw_leads, refusal, AlertReason.TRACK_FILE_NOT_WRITABLE)
 
     next_index = first + len(batch)
-    await _save_progress(raw_leads, next_index, completed=next_index > len(leads))
+    completed = next_index > len(leads)
+    await _save_progress(
+        raw_leads, next_index, completed=completed, day=today, rows_today=rows_today + len(batch)
+    )
+    if not completed:
+        await _enqueue_next_batch(file_id, today)
     await _mark_done(job)
     not_sent = len(batch) - sent
     logger.info("Job done", extra=_log_fields(job) | {"sent": sent, "not_sent": not_sent})
@@ -251,6 +300,46 @@ async def _is_done(job: JobMessage) -> bool:
 async def _get_raw_leads(file_id: str) -> RawLeads:
     document = await get_async_firestore_client().get_document(Collection.RAW_LEADS, file_id)
     return RawLeads.model_validate(document)
+
+
+def _rows_processed_on(raw_leads: RawLeads, day: date) -> int:
+    """Rows of the file already processed on `day` (0 when its last batch was another day)."""
+    if raw_leads.batch_date != day.isoformat():
+        return 0
+    return raw_leads.rows_today or 0
+
+
+def _is_working_day(day: date) -> bool:
+    """Monday to Friday (no holidays)."""
+    return day.weekday() <= LAST_WORKING_WEEKDAY
+
+
+def _next_working_day(day: date) -> date:
+    """The first Monday to Friday after `day` (Friday, Saturday and Sunday give Monday)."""
+    following = day + timedelta(days=1)
+    while not _is_working_day(following):
+        following += timedelta(days=1)
+    return following
+
+
+async def _enqueue_next_batch(file_id: str, today: date) -> None:
+    """Enqueue the job of the next batch, next working day at 09:00 in Tunis.
+
+    The task id holds the file and the scheduled day: Cloud Tasks keeps one task per id, and the
+    wrapper answers an id already taken as already enqueued, so every call of the same day leaves
+    one task. Any other error propagates (transient, retried).
+    """
+    day = _next_working_day(today)
+    successor = JobMessage(
+        job_type=JobType.PROSPECT_LEADS,
+        created_at=now(),
+        payload=ProspectLeadsPayload(file_id=file_id).model_dump(mode="json"),
+    )
+    await get_async_cloud_tasks_client().create_task(
+        successor,
+        task_id=f"prospect-{file_id}-{day.isoformat()}",
+        schedule_time=datetime.combine(day, NEXT_BATCH_TIME, tzinfo=TUNIS).astimezone(UTC),
+    )
 
 
 async def _download(file_id: str) -> bytes:
@@ -399,23 +488,36 @@ async def _send_invitation(address: str) -> bool:
     return True
 
 
-async def _save_progress(raw_leads: RawLeads, index: int, *, completed: bool) -> None:
-    """Store the first row not processed, the status and `updated_at` only."""
+async def _save_progress(
+    raw_leads: RawLeads, index: int, *, completed: bool, day: date, rows_today: int
+) -> None:
+    """Store, in one update, the first row not processed, the status, the day and its rows
+    processed (daily cap), and `updated_at` only.
+    """
     status = RawLeadsStatus.COMPLETED if completed else RawLeadsStatus.RUNNING
-    progress = raw_leads.model_copy(
-        update={"index": index, "status": status, "updated_at": datetime.now(UTC)}
+    progress = RawLeads.model_validate(
+        raw_leads.model_dump()
+        | {
+            "index": index,
+            "status": status,
+            "batch_date": day.isoformat(),
+            "rows_today": rows_today,
+            "updated_at": now(),
+        }
     )
     await get_async_firestore_client().update_document(
         Collection.RAW_LEADS,
         raw_leads.file_id,
-        progress.model_dump(mode="json", include={"index", "status", "updated_at"}),
+        progress.model_dump(
+            mode="json", include={"index", "status", "batch_date", "rows_today", "updated_at"}
+        ),
     )
 
 
 async def _mark_failed(raw_leads: RawLeads) -> None:
     """Change the status and `updated_at` only."""
     failed = raw_leads.model_copy(
-        update={"status": RawLeadsStatus.FAILED, "updated_at": datetime.now(UTC)}
+        update={"status": RawLeadsStatus.FAILED, "updated_at": now()}
     )
     await get_async_firestore_client().update_document(
         Collection.RAW_LEADS,
@@ -425,8 +527,10 @@ async def _mark_failed(raw_leads: RawLeads) -> None:
 
 
 async def _mark_done(job: JobMessage) -> None:
-    now = datetime.now(UTC)
-    run = JobRun(job_type=job.job_type, status=JobRunStatus.DONE, created_at=now, updated_at=now)
+    moment = now()
+    run = JobRun(
+        job_type=job.job_type, status=JobRunStatus.DONE, created_at=moment, updated_at=moment
+    )
     try:
         await get_async_firestore_client().create_document(
             Collection.JOB_RUNS, run.model_dump(mode="json"), document_id=job.job_id

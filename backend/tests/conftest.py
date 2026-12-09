@@ -153,3 +153,68 @@ def resend_api(monkeypatch: pytest.MonkeyPatch) -> FakeResend:
     fake = FakeResend()
     monkeypatch.setattr(requests.Session, "request", fake.request)
     return fake
+
+
+from google.cloud import tasks_v2  # noqa: E402  (appended with the Cloud Tasks fake, slice 4a)
+
+from tests.fakes import FakeCloudTasks  # noqa: E402
+
+CLOUD_TASKS_SETTINGS = {
+    "CLOUD_TASKS_LOCATION": "europe-west1",
+    "CLOUD_TASKS_QUEUE": "prospection",
+    "CLOUD_TASKS_SERVICE_URL": "https://leadops.example.run.app",
+    "CLOUD_TASKS_SERVICE_ACCOUNT": "tasks@test-project.iam.gserviceaccount.com",
+}
+
+
+@pytest.fixture(autouse=True)
+def cloud_tasks(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeCloudTasks]:
+    """Cloud Tasks configured, and faked at the SDK client the wrapper builds (sync and async)."""
+    fake = FakeCloudTasks()
+    real_sync_client = tasks_v2.CloudTasksClient
+
+    class FakeAsyncClient:
+        async def create_task(self, *, parent: str, task: tasks_v2.Task, **kwargs: Any) -> tasks_v2.Task:
+            return fake.create(task)
+
+    class FakeSyncClient:
+        queue_path = staticmethod(real_sync_client.queue_path)
+
+        def create_task(self, *, parent: str, task: tasks_v2.Task, **kwargs: Any) -> tasks_v2.Task:
+            return fake.create(task)
+
+    monkeypatch.setattr(tasks_v2, "CloudTasksAsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(tasks_v2, "CloudTasksClient", FakeSyncClient)
+    for name, value in CLOUD_TASKS_SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    caches = [get_settings, gcp.get_cloud_tasks_client, gcp.get_async_cloud_tasks_client]
+    for getter in caches:
+        getter.cache_clear()
+    yield fake
+    for getter in caches:
+        getter.cache_clear()
+
+
+import sys  # noqa: E402  (appended with the fixed clock, gate.code 4a D3)
+from datetime import UTC, datetime, timedelta, timezone  # noqa: E402
+
+# Wednesday 2026-12-09 at 10:00 in Tunis (UTC+1): a working day, far from midnight.
+FIXED_NOW = datetime(2026, 12, 9, 10, 0, tzinfo=timezone(timedelta(hours=1))).astimezone(UTC)
+
+
+@pytest.fixture(autouse=True)
+def fixed_clock(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    """Every test runs on Wednesday 2026-12-09 10:00 Tunis, whatever the real day: `now` is
+    replaced in app.core.clock and in every loaded `app.*` module that imported it. A test that
+    sets another moment (e.g. the `now` fixture of the daily file) replaces it again after this.
+    """
+    # Imported by module path: the name `app` of this file is the FastAPI app.
+    real_now = importlib.import_module("app.core.clock").now
+
+    def fixed_now() -> datetime:
+        return FIXED_NOW
+
+    for module in [m for name, m in list(sys.modules.items()) if name.split(".")[0] == "app"]:
+        if getattr(module, "now", None) is real_now:
+            monkeypatch.setattr(module, "now", fixed_now)
+    return FIXED_NOW

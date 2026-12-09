@@ -557,3 +557,128 @@ gate.code 3b, decisions of the developer (2026-12-09T15:32:31+01:00):
   requests, same key and content). Refrozen on 2026-12-09T15:54:21+01:00. New sha256:
   test_leads_prospection_send.py 0746f103381878db8e66b35120863adadc06bac71e8588d3806129a97ffe7a49.
 - **gate.code 3b: validated** ("validé", 2026-12-09T16:42:18+01:00).
+
+# Slice 4, continue
+
+## Contract, slice 4
+
+Goal of the slice: a launched file is emailed 50 rows per working day until its end, without
+anyone relaunching it; one job runs at a time; a stuck file can be relaunched.
+
+Day: the calendar day in Africa/Tunis (UTC+1, no daylight saving). Working day: Monday to Friday,
+no holidays (decision kept).
+
+**Next batch** [A1, answered: option 2 with the developer's rule]. At the end of a batch that
+leaves rows (file still `running`), the `prospect_leads` job enqueues its successor through Cloud
+Tasks: same payload `{file_id}`, new `job_id`, `schedule_time` = next working day 09:00
+Africa/Tunis, delivered to the existing `POST /cloud_task` route.
+- Task id = `prospect-{file_id}-{YYYY-MM-DD}` of the scheduled day: Cloud Tasks creates one task
+  per id, so a retry, a redelivery or a relaunch on the same day never makes a second chain.
+- Order: batch, track file, `raw_leads` (progress and cap), enqueue, completion marker. The
+  enqueue failing is transient: 3 attempts, then 503; Pub/Sub redelivers the message until
+  Cloud Tasks answers. A redelivery finds today's cap reached, sends nothing, and enqueues again.
+- A job that finds the cap reached also enqueues (same task id: no second task).
+- Completed or failed file: nothing enqueued. A relaunch publishes through Pub/Sub as today and
+  restarts the chain.
+- No Cloud Scheduler job, no new JobType.
+
+**Daily cap** (decision kept, slice 1 addition). `RawLeads` gains `batch_date` (day of the last
+batch, `YYYY-MM-DD`, Africa/Tunis) and `rows_today` (rows processed that day, 0 to 50); both
+optional, absent on documents of slices 1 to 3. The `prospect_leads` job, under the lease, after
+reading `raw_leads`:
+- `batch_date` is today and `rows_today` >= 50: nothing sent, nothing written, answered
+  `data {file_id, sent: 0, not_sent: 0}`, marker stored.
+- otherwise the batch is at most `50 - rows_today` rows (today) or 50 (a new day); at the end
+  `batch_date` = today, `rows_today` += rows processed, written in the same update as `index`.
+This settles 2b D3 (one message sending up to 150 rows) and 2b review finding 1 (marker write
+failing after the progress write): the retry finds the cap reached.
+A launch on a working day sends its first batch at once; it counts in that day's cap.
+
+**Lease** (decision kept: one job at a time, all files). A Firestore document
+`leases/prospection {holder: job_id, expires_at}`. The `prospect_leads` job takes it first, before
+reading `job_runs/{job_id}` (2a decision), and releases it at the end, success or failure.
+- Taken by another job and not expired: answered 503 (transient), the broker redelivers.
+- Expired: taken over. Duration 15 min (`PROSPECTION_LEASE_SECONDS`, default 900), longer than
+  the longest delivery (2a review finding 4: 3 attempts, Drive and Resend retries).
+- Take and release are atomic: a new wrapper method in `gcp/firestore.py` running a Firestore
+  transaction (take if absent or expired; release only if the holder is still this job).
+- Under the lease the job re-reads `raw_leads` before writing `failed` (2a review finding 5).
+
+**Relaunch** (decision kept). `POST /leads/prospection` on a file `running` whose `updated_at` is
+more than 4 days old (no progress) is accepted like a failed one: status `running`, `index` kept,
+a new job published. Running and recent: 409, as today. Completed: 409.
+
+Firestore documents: `raw_leads/{file_id}` (+ `batch_date`, `rows_today`), `leases/prospection`
+(new collection `LEASES`, model `Lease {holder, expires_at, created_at, updated_at}`),
+`job_runs/{job_id}`.
+
+Settles F1 only in part: a file whose message outlives every redelivery (Pub/Sub keeps it 7 days)
+has no successor; it is relaunched after 4 days without progress (C item).
+
+Not in 4: AI search of missing addresses (slice 5). Real sending becomes possible at the end of
+slice 4 (README: Cloud Tasks queue, settings, first real run checklist).
+
+## Slices 4a and 4b
+
+| slice | what can be checked at its end | depends_on |
+|---|---|---|
+| 4a daily | a batch that leaves rows enqueues one task for the next working day 09:00 (Friday: Monday); a failed enqueue answers 503 and the redelivery enqueues without sending; a file never gets more than 50 rows a day, retries and duplicates included | 3b |
+| 4b lease and relaunch | two jobs never run at once (503, then redelivered); an expired lease is taken over; a running file without progress for 4 days can be relaunched; `failed` never overwrites a relaunched file | 4a |
+
+## Triage, slice 4
+
+A: **A1** next batch trigger: option 2 (Cloud Tasks chain) with the developer's rule (enqueue
+failure: 503, Pub/Sub redelivers); fixed task id added by the orchestrator. Contract accepted by
+the developer ("ok", 2026-12-09T17:24:42+01:00). No new dependency; no new GCP service (Cloud Tasks is in the stack; a
+queue must exist in production, README).
+B: the items of the contract, tested in 4a or 4b.
+C (neither built nor tested): a message dropped by Pub/Sub after 7 days of failed enqueues (file
+relaunched after 4 days); Tunisian holidays; a Cloud Tasks task deleted by hand; a lease held past
+15 min by a slow job (two jobs overlap).
+
+## Units, slice 4a
+
+Precisions (B, orchestrator): the clock is read through one new function
+`app.core.clock.now() -> datetime` (UTC, aware), so tests set "today"; every `datetime.now(UTC)`
+of the prospection job goes through it. The Cloud Tasks client is the existing
+`get_async_cloud_tasks_client()` (`task_id`, `schedule_time`). The task body is the
+`JobMessage` of the successor (job_type `prospect_leads`, payload `{file_id}`, new job_id).
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| test.daily | test | tests/acceptance/test_leads_prospection_daily.py (new); tests/fakes.py / conftest.py extended only if needed (diff shown before freezing) | gate.triage 4 gates | red for the right reason, twice |
+| gate.tests 4a | HUMAN | - | test.daily needs | explicit validation |
+| async.daily | async | core/clock.py (new), globals/raw_leads.py, async_jobs/prospect_leads.py | gate.tests 4a gates | slice tests green, earlier ones unchanged |
+| review.crosscut 4a | review | .claude/reviews/leads-prospection.md | async.daily observes | report written |
+| gate.code 4a | HUMAN | - | - | explicit validation |
+
+gate.tests (4a): **open**. D1 (shared Cloud Tasks fake) option 1: FakeCloudTasks appended to
+tests/fakes.py and the autouse `cloud_tasks` fixture appended to tests/conftest.py (diff shown).
+Validated explicitly by the developer on 2026-12-09T18:21:07+01:00 ("implémente", after a Plannotator review with no
+change requested). Frozen sha256:
+- tests/acceptance/test_leads_prospection_daily.py: 3b350072b623c539a01f9c61ea7a2b8778877d4d97bb3df967e5802908c05ab5
+- tests/fakes.py: 13d023d36d30873145372d676d9333e8503717432117dfec308cfc5b36b78059
+- tests/conftest.py: 2595e7e7f174173790bca73d9ec445aaefeacced24ca0696ab3511aabb73d1ba
+- unchanged: launch 55301d74…, receive 2b19be90…, send 0746f103…, track 9b431a6a…, no_duplicate ba49a9cc…, pytest.ini 129fa58a…
+
+gate.code 4a, decisions of the developer (2026-12-09T19:16:55+01:00):
+- **D1** (review finding 1, a batch can go out on Saturday or Sunday): option 2. On a non-working
+  day (Saturday, Sunday, Africa/Tunis) the job takes the cap-reached path: nothing sent, nothing
+  written to raw_leads, the task for the next working day enqueued, marker stored, answer sent 0 /
+  not_sent 0. A launch on a weekend waits for Monday 09:00. Replaces the kept decision "no guard
+  against theoretical weekend launches". New frozen acceptance test, shown before freezing.
+- **D2** (review finding 2, ZoneInfo without a tz database in the image): option 2, new dependency
+  approved: `tzdata==2026.6` in requirements.txt (not installed in the local venv yet).
+  ZoneInfo("Africa/Tunis") kept.
+- Info items: Cloud Tasks queue, settings and grants go in the 4b README checklist; `rows_today`
+  bounds and `batch_date` format left as they are.
+  Test 9 (weekend) shown to the developer and frozen on 2026-12-09T19:43:33+01:00 ("implémente"). New sha256:
+  test_leads_prospection_daily.py bc91d3c00c68b354b06fa3790afc72254142fde37ad88df39b1e15bc55f0acff.
+- **D3** (the suite fails on a weekend: 49 tests red with the clock on a Saturday, checked by the
+  orchestrator): option 1, an autouse fixture appended to tests/conftest.py sets
+  `app.core.clock.now` to Wednesday 10:00 Africa/Tunis; the 4a `now(moment)` fixture still
+  overrides it. Diff shown before refreezing conftest.py. tzdata 2026.6 installed in the local venv
+  (2026-12-09T19:49:13+01:00).
+  conftest.py with the fixed clock frozen on 2026-12-09T20:32:40+01:00 (developer asked to commit after seeing the
+  diff). New sha256: tests/conftest.py 4aa194d585a6f5c28fda51ce4e98dd4d5f99d392d2de1997ec870b8a581a03b9.
+- **gate.code 4a: validated** (the developer asked to commit, 2026-12-09T20:32:40+01:00).
