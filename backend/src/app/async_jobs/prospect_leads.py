@@ -20,13 +20,20 @@ Behavior:
     5. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
        exactly one `@`, any whitespace (tab and non-breaking space included), `,`, `;` or `/`,
        nothing before the `@`, no `.` in the domain, or a domain starting or ending with `.`) is
-       not sent. Otherwise the invitation is sent with the idempotency key of the address; an
+       not sent. An address already emailed is not sent either: the normalized `email` of a track
+       row whose `sent` is `yes` (any case, surrounding spaces allowed), from any leads file, or
+       an address accepted earlier in this batch. Otherwise the invitation is sent with the idempotency key of the address; an
        address refused by the provider is not sent and the next row goes on. Two consecutive
        send calls are spaced by `EMAIL_SEND_INTERVAL_SECONDS` (default 0.6 s; none before the
        first call, none for a row skipped without calling the provider): Resend allows about 2
        requests per second by default, and a rate-limit answer is a transient error that
        restarts the batch from its first row. Every row of the batch, sent or not, gives a track
        row (`sent` = `yes` when the provider accepted the email, empty otherwise).
+       Early stop: when the batch stops on a row (sender misconfigured, or any other error such
+       as a provider outage), the rows processed before it are merged and written to the track
+       file as in step 6, then the stop goes on (see the failure modes): failed, or a retry of
+       the attempt. The rows after it are not written. A failure of that write is logged and does
+       not change the stop.
     6. Writes the track file: the rows already in it, kept as they are (manual edits included),
        merged with the rows of the batch; the existing file is updated in place, or a new one is
        created in the folder of step 3.
@@ -39,8 +46,12 @@ Idempotency: the job key is `job_id` (completion marker, checked first). The ema
 sha256 of the normalized address: a retry sends the batch again with the same keys and bodies,
 and the provider answers the emails already accepted without sending them twice (24 h window).
 `raw_leads` is only written at the end of the batch, so a retry restarts from the same `index`.
-The track file is written before `raw_leads`: a retry reads it back, and the merge does not append
-a row already there (same expected fields), so it is written once per lead.
+The track file is written before `raw_leads`, and also when the batch stops early: a retry, a
+redelivery or a relaunch reads it back, emails no address marked sent there, and the merge does
+not append a row already there (same expected fields), so each lead is written once and each
+address emailed once. Each attempt that stops during the sends writes the track file first (at
+most 3 Drive writes per failed delivery), so the next attempt does not request again the
+addresses already accepted.
 
 Failure modes:
     - Functional (no retry): invalid payload; file refused by Drive or not a valid CSV; track file
@@ -48,7 +59,7 @@ Failure modes:
       no `email` or `sent` column), not editable by the Drive account (`canEdit` false), or in
       conflict (several files with its name), all found before any email and leaving every
       track file untouched; email sender misconfigured (`EmailConfigError`: a missing setting, a
-      rejected key or sender), which stops the batch; the final write of the track file refused
+      rejected key or sender), which stops the batch (the rows before it are tracked); the final write of the track file refused
       by Drive with a 403 (read-only file, storage full), after the batch was sent: its emails
       are not tracked, and a relaunch sends them again with the same keys (not delivered twice
       within the provider's 24 h window). The file is marked `failed` (`index` unchanged), so
@@ -57,6 +68,9 @@ Failure modes:
       idempotency key from `job_id`).
     - Transient (any other error: Drive, a track file update answered 404 included, Firestore,
       provider outage, rate limit, timeout, a failed write of `failed` included): 3 attempts.
+    - Transient during the sends: the rows processed before the failing one are written to the
+      track file, then the error is raised again for the retry (those rows are not emailed
+      again).
     - Exhausted: returns None, the file stays `running` at the same `index` and the message is
       redelivered.
 
@@ -100,6 +114,7 @@ from .track_file import (
     TrackFileNotWritable,
     TrackFileUnreadable,
     TrackRow,
+    is_sent,
     merge,
     parse,
     track_row,
@@ -186,6 +201,7 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
     first = raw_leads.index
     batch = leads[first - 1 : first - 1 + BATCH_SIZE]
     interval = get_settings().email_send_interval_seconds
+    emailed = _already_emailed(track_rows)
     sent = 0
     called = False
     new_rows: list[TrackRow] = []
@@ -193,16 +209,23 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
         for lead in batch:
             address = normalize_address(lead["email"] or "")
             accepted = False
-            if _is_valid_address(address):
+            if _is_valid_address(address) and address not in emailed:
                 if called:
                     await asyncio.sleep(interval)  # Stays under the provider's rate limit.
                 called = True
                 accepted = await _send_invitation(address)
+            if accepted:
+                emailed.add(address)
             sent += int(accepted)
             new_rows.append(track_row(lead, sent=accepted))
     except EmailConfigError as e:
         refusal = e
+    except Exception:
+        # Track what was accepted, then re-raise: backoff retries as before.
+        await _write_track_on_stop(job, track_id, merge(track_rows, new_rows))
+        raise
     if refusal is not None:
+        await _write_track_on_stop(job, track_id, merge(track_rows, new_rows))
         return await _stop(job, raw_leads, refusal, AlertReason.SENDER_CONFIG)
 
     try:
@@ -312,6 +335,25 @@ async def _read_track() -> tuple[str | None, list[TrackRow]]:
     except DriveFileError:
         raise TrackFileUnreadable(_TRACK_REFUSED) from None
     return found[0], parse(content)
+
+
+def _already_emailed(rows: list[TrackRow]) -> set[str]:
+    """Normalized addresses of the track rows marked sent (`yes`, any case, spaces allowed)."""
+    return {normalize_address(row["email"]) for row in rows if is_sent(row)}
+
+
+async def _write_track_on_stop(job: JobMessage, track_id: str | None, rows: list[TrackRow]) -> None:
+    """Write the track file when the batch stops early; a failure is logged, never raised.
+
+    The stop itself (failed and alert, or redelivery) goes on whatever happens here.
+    """
+    try:
+        await _write_track(track_id, rows)
+    except Exception as e:  # noqa: BLE001 - the stop must go on; nothing is retried here.
+        logger.error(
+            "Track file not written on early stop",
+            extra=_log_fields(job) | {"error_type": type(e).__name__},
+        )
 
 
 async def _write_track(track_id: str | None, rows: list[TrackRow]) -> None:

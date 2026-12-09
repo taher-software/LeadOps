@@ -498,3 +498,62 @@ gate.code 3a, second pass (2026-12-08T19:31:25+01:00):
   address" is enforced in 3b by a separate check on the normalized email before sending.
 - Accepted with the side effect: a 403 rate limit on the source download is now retried.
 - **gate.code 3a: validated** ("validé").
+
+## Slice 3b, no duplicate
+
+What can be checked at its end: an address already emailed (track row with `sent` = `yes`, any
+source file) or accepted earlier in the same batch gets no email and counts in `not_sent`; a retry
+or relaunch appends no row twice; when the batch stops early the track file is still uploaded
+with the rows processed so far (A2); a sender configuration error still marks the file failed and
+tries the alert.
+
+Precisions (B, from the contract):
+- Already emailed = normalized `email` (as `normalize_address`, so case and surrounding spaces
+  do not matter) of every track row whose `sent` is `yes` (case-insensitive), plus every address
+  accepted earlier in this batch. A track row with `sent` empty does not block: the address is
+  emailed and that row goes to `yes` (merge rule of 3a).
+- A row not sent because already emailed is still merged into the track (`sent` empty; a row
+  identical to one already there is not appended again).
+- Early stop (A2): sender configuration error (failed + alert) and provider outage after the
+  retries (503, the message is redelivered). In both, the rows processed before the stop are
+  merged and uploaded, then the stop goes on as before. Rows after the stop are not written.
+- Sender configuration error: the alert goes through the same misconfigured sender; it fails,
+  is logged, and the answer stays failed (3a minor item).
+- **D1** (answered 2026-12-09, option 1): when the early-stop upload itself fails (Drive still
+  down after the backoff), the failure is logged and the stop goes on as before (config error:
+  failed + alert; outage: 503). C item: a relaunch more than 24 h later may email those rows a
+  second time. Not tested.
+
+## Units, slice 3b
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| test.no_duplicate | test | tests/acceptance/test_leads_prospection_no_duplicate.py (new); tests/fakes.py extended only if needed (shown before freezing) | gate.code 3a gates | red for the right reason, twice; regression cases (no double append) may be green and say so |
+| gate.tests 3b | HUMAN | - | test.no_duplicate needs | explicit validation |
+| async.no_duplicate | async | async_jobs/prospect_leads.py, async_jobs/track_file.py | gate.tests 3b gates | slice tests green, earlier ones unchanged |
+| review.crosscut 3b | review | .claude/reviews/leads-prospection.md | async.no_duplicate observes | report written |
+| gate.code 3b | HUMAN | - | - | explicit validation |
+
+gate.tests (3b): **open**. Validated explicitly by the developer on 2026-12-09T15:16:35+01:00 ("implémente"), after a
+readability correction (lead numbers as keys, `requested` vs `resend_api.sent`; the `sent`
+assertion kept). Frozen sha256:
+- tests/acceptance/test_leads_prospection_no_duplicate.py: b5b8a18525029e2e53155e174938a09dcdc3cb178667695645e91e918b09bf7e
+- unchanged: launch, receive, send, track, conftest, pytest.ini, fakes.py (afa3d400…)
+
+gate.code 3b, decisions of the developer (2026-12-09T15:32:31+01:00):
+- **D1** (review blocking finding, outage: rows emailed in attempt 1 not tracked): option 1. In the
+  send loop, on any error other than EmailConfigError, merge and upload the rows processed so far
+  (D1 of triage: a failed upload is logged), then re-raise; backoff retries as before.
+  `_BatchInterrupted` and the upload in on_giveup are removed. At most 3 Drive writes per failed
+  delivery.
+- **D2** (review warning, test 7 green only because FakeResend accepts a repeated key during the
+  outage): option 1. New acceptance test 8: an outage that refuses every request (repeated keys
+  included) after 2 emails; 503, the track holds leads 1 and 2, the retries do not request them
+  again. Local fixture, fakes.py unchanged. Shown to the developer before freezing.
+  Test 8 shown to the developer and frozen on 2026-12-09T15:43:53+01:00 ("implémente"). New sha256:
+  test_leads_prospection_no_duplicate.py ba49a9cc14cc8178eb3f113e2e7430b11df413b2f2b807c541a240c1a3f23eef.
+- **D3** (D1 contradicts the frozen 2b test "3 requests per address" during an outage): option 1,
+  the 2b test changed as shown to the developer (lead already sent: 1 request; failing lead: 3
+  requests, same key and content). Refrozen on 2026-12-09T15:54:21+01:00. New sha256:
+  test_leads_prospection_send.py 0746f103381878db8e66b35120863adadc06bac71e8588d3806129a97ffe7a49.
+- **gate.code 3b: validated** ("validé", 2026-12-09T16:42:18+01:00).

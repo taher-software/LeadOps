@@ -216,8 +216,9 @@ async def test_resend_outage_returns_503_and_retries_never_email_anyone_twice(
     client: httpx.AsyncClient, job: Job, drive: FakeDrive, resend_api: FakeResend,
     fake_db: FakeFirestore,
 ) -> None:
-    """Resend breaks down after one email: 3 attempts, then 503; each retry repeats the same
-    email and key per address, so the first lead is emailed only once and the file stays running.
+    """Resend breaks down after one email: 3 attempts, then 503; the lead already sent is tracked
+    and not requested again, the failing lead is retried with the same email and key, and the
+    file stays running.
     """
     drive.files[FILE_ID] = leads_csv(*numbered(1, 2))
     resend_api.down_after = 1
@@ -227,9 +228,9 @@ async def test_resend_outage_returns_503_and_retries_never_email_anyone_twice(
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "RetryExhausted"
     assert resend_api.sent == ["lead01@example.tn"]
-    for address in numbered(1, 2):
+    for address, attempts in (("lead01@example.tn", 1), ("lead02@example.tn", 3)):
         calls = [call for call in resend_api.calls if call["to"] == address]
-        assert len(calls) == 3
+        assert len(calls) == attempts
         assert {call["idempotency_key"] for call in calls} == {key_of(address)}
         assert len({(call["subject"], call["html"]) for call in calls}) == 1
     after = fake_db.get(DOCUMENT)

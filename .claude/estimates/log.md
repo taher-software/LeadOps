@@ -47,3 +47,12 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 3a track | tests review | developer | 2026-12-08T14:19:30+01:00 | 2026-12-08T14:27:44+01:00 | ? | 1 |
 | leads-prospection | 3a track | code corrections | agents | 2026-12-08T14:27:44+01:00 | 2026-12-08T14:30:43+01:00 | ? | 1 |
 | leads-prospection | 3a track | code review | developer | 2026-12-08T14:30:43+01:00 | 2026-12-08T19:31:25+01:00 | ? | 1 |
+| leads-prospection | 3b no duplicate | tests written | agents | 2026-12-08T19:42:03+01:00 | 2026-12-08T19:45:11+01:00 | 3 | 0 |
+| leads-prospection | 3b no duplicate | tests review | developer | 2026-12-08T19:45:11+01:00 | 2026-12-09T15:16:35+01:00 | ? | 0 |
+| leads-prospection | 3b no duplicate | implementation | agents | 2026-12-09T15:16:35+01:00 | 2026-12-09T15:18:30+01:00 | 2 | 0 |
+| leads-prospection | 3b no duplicate | cross-cutting review | agents | 2026-12-09T15:18:30+01:00 | 2026-12-09T15:20:54+01:00 | ? | 0 |
+| leads-prospection | 3b no duplicate | code review | developer | 2026-12-09T15:20:54+01:00 | 2026-12-09T15:32:31+01:00 | ? | 0 |
+| leads-prospection | 3b no duplicate | test corrections | agents | 2026-12-09T15:32:31+01:00 | 2026-12-09T15:33:27+01:00 | ? | 1 |
+| leads-prospection | 3b no duplicate | tests review | developer | 2026-12-09T15:33:27+01:00 | 2026-12-09T15:43:53+01:00 | ? | 1 |
+| leads-prospection | 3b no duplicate | code corrections | agents | 2026-12-09T15:43:53+01:00 | 2026-12-09T15:54:21+01:00 | ? | 1 |
+| leads-prospection | 3b no duplicate | code review | developer | 2026-12-09T15:54:21+01:00 | 2026-12-09T16:42:18+01:00 | ? | 1 |

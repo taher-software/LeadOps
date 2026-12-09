@@ -645,3 +645,152 @@ failing (only technical tests); the order track write, then `raw_leads`, then th
   here (130 passed); the second run is the build agents' run.
 
 Nothing was blocked, no code was modified.
+
+---
+
+# Slice 3b, no duplicate: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `8b7e423` (diff against
+HEAD + untracked files), limited to slice 3b. Unit observed: `async.no_duplicate`. Files:
+`backend/src/app/async_jobs/prospect_leads.py` (changed),
+`backend/tests/async_jobs/test_prospect_leads_early_stop.py` (new technical test),
+`backend/tests/acceptance/test_leads_prospection_no_duplicate.py` (frozen, read only). Inputs:
+BOM (Contract slice 3, 3a decisions, "Slice 3b, no duplicate" incl. D1 option 1, Units slice
+3b). Frozen file sha256 checked: `b5b8a185…bf7e`, matches the BOM. `track_file.py` and
+`tests/fakes.py` are unchanged. Suite run here once: **156 passed**.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/async_jobs/prospect_leads.py:169-177, 240-242` (`_on_giveup`, `_BatchInterrupted`) | A2 on an outage writes only the rows of the **last** attempt. In a real outage, attempts 2 and 3 fail on the first row, so the emails sent in attempt 1 are not tracked (finding 1). |
+| 2 | `backend/tests/fakes.py:385-393` (`FakeResend.request`) with frozen test 7 | The fake answers a replayed key with 200 even while it is "down". Test 7 is green only because of that (finding 2). |
+| 3 | `backend/src/app/async_jobs/prospect_leads.py:221-245` | The send loop: the already-emailed set, pacing, the sender-configuration stop and its write. |
+
+Behaviors no frozen test covers: an outage that also refuses replayed keys (the realistic case:
+finding 1); the early-stop write failing (D1, technical test only); an outage on attempt 3 that
+starts earlier than on attempt 1; a lead whose own track row is already `yes` (covered indirectly
+by test 5).
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 1 | 1 | 1 | **81** / 100 |
+
+## Findings
+
+### 1. On an outage, the rows sent before the retries are not tracked
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:240-242, 169-177; docstring :51, :69-71
+Severity:    blocking
+Description: The rows given to _on_giveup are the ones of the last attempt only. Every attempt
+             starts again from row 1 with the track read from Drive, which the earlier attempts
+             did not write. In a real Resend outage, every request is answered 5xx, replayed keys
+             included. So attempts 2 and 3 fail on lead 1 with new_rows = [], and the give-up
+             uploads the track without leads 1 and 2, which were really emailed in attempt 1.
+             This breaks A2 ("the rows processed before the stop are merged and uploaded") on
+             the most common shape of an outage. The redelivery then emails 1 and 2 again,
+             protected only by the Resend 24 h key (A1, which was meant to be the last resort).
+             The docstring at :69-71 says the opposite.
+             Checked with a probe outside the repo (Resend answers 500 to every request once
+             2 emails were sent): answer 503, Resend sent = [lead01, lead02], calls = [lead01,
+             lead02, lead03, lead01, lead01], track file = header only.
+Suggestion:  Write the track on every interrupted attempt, not on give-up: in the
+             `except Exception` of the loop, `await _write_track_on_stop(job, track_id,
+             merge(track_rows, new_rows))` and then re-raise the original error (`raise`).
+             Then drop `_BatchInterrupted` and restore the plain give-up log. The next attempt
+             reads the rows back and skips the addresses already sent. This also stops the
+             retries from requesting leads 1 and 2 again. Lead 3 still gets its 3 attempts
+             (2b contract). Cost: at most 3 Drive writes per failed delivery. Update the
+             docstring at :51 ("write the track file only at the end") and :69-71.
+```
+
+```text
+Pub/Sub    Handler(try)        Resend        Drive(track)
+  |  deliver  |                   |               |
+  |---------->| #1 lead01,lead02 ->| 200, 200      |
+  |           | #1 lead03 -------->| 500           |
+  |           | #2 lead01 -------->| 500  (outage: replay refused too)
+  |           | #3 lead01 -------->| 500           |
+  |           | give-up rows = [] ----------------->| header only   ✗ lead01/02 lost
+  |<-- 503 ---|                   |               |
+  |  redeliver| lead01,lead02 ---->| deduped only if < 24 h
+```
+
+### 2. Frozen outage test passes because of the fake, not the real provider
+
+```text
+Location:    backend/tests/acceptance/test_leads_prospection_no_duplicate.py:315 with
+             backend/tests/fakes.py:385-393
+Severity:    warning
+Description: `down_after` checks the idempotency replay before the outage, so in the fake a
+             retried lead01 or lead02 still gets 200 while "down". Attempt 3 then re-processes
+             lead01 and lead02 and fails on lead03, which is why finding 1 does not show up.
+             Real Resend in a 5xx outage does not answer replays from its cache. The test is
+             frozen, so it cannot be changed by a build agent.
+Suggestion:  Raise it to the developer as a test anomaly. Option: add a frozen case where the
+             outage refuses every request (as `sender_breaks_after` does with a (500,
+             "application_error") error), asserting that the track holds leads 1 and 2 after the
+             503. Show it before re-freezing.
+```
+
+### 3. Two deliberate departures from the async skill: assessed, acceptable
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:240-242 and :366-372
+Severity:    info
+Description: (a) `except Exception` in the send loop always re-raises, so backoff still sees
+             every transient error and the retry count, the 503 and `raise_on_giveup=False` are
+             unchanged. `CancelledError` (BaseException) is not caught. Errors that were retried
+             before 3b (any non-`EmailConfigError` error, `FunctionalJobError` included) are
+             still retried. (b) `_write_track_on_stop` swallowing everything is D1 option 1,
+             logs `error_type` only, and is used in the config stop and in the give-up. Neither
+             changes a retry or an answer code. The skill's rule ("no broad except inside") is
+             there to prevent swallowed retries, and neither of these swallows one.
+Suggestion:  Keep (b). If finding 1 is fixed as suggested, (a) becomes `except Exception:
+             await _write_track_on_stop(...); raise`, which is simpler: no wrapper class and no
+             `__cause__` unwrapping in the give-up log. Say in a comment why it is broad.
+```
+
+## Build points raised, assessed
+
+- **Retries and 503 path.** Same decorator (`Exception`, `max_tries=3`, `raise_on_giveup=False`,
+  `logger=None`). The async `on_giveup` is awaited by backoff (checked by the technical test and
+  test 7). The answer is None, which the worker route turns into 503. Correct, apart from the
+  content of the give-up write (finding 1).
+- **2b "3 attempts per address".** Holds: every attempt restarts from row 1, so the failing
+  address is requested 3 times (probe: lead03 once and lead01 twice. With finding 1 fixed,
+  lead03 would get all 3).
+- **Idempotency under redelivery.** The marker is still checked first, and `raw_leads` and the
+  marker are still written only after the final track write. A redelivery reads the track and
+  skips every `yes` address, with no request at all (test 7, test 5). Duplicates on the
+  give-up path are covered by finding 1.
+- **Already-emailed set.** `normalize_address` of every `is_sent` row (case and spaces) is the
+  same normalization as the send. Addresses are added only on acceptance, so a refused address
+  does not block a later lead with the same address. A row skipped as already emailed is merged
+  with `sent` empty and never downgrades an existing `yes` (merge rule of 3a).
+- **Pacing.** `called` is set only on a real provider call, so a skipped row causes no sleep and
+  no sleep happens before the first call. The interval is unchanged.
+- **Sender configuration stop.** The failing row is not appended, and the rows before it are
+  written, then `_stop` (failed + one alert). This matches the BOM and test 6.
+- **No address in logs.** Give-up and early-stop logs carry job fields and `error_type` only.
+  The `_BatchInterrupted` message is constant. Its `rows` (addresses) are never logged, because
+  backoff's logger is off. Checked by the technical test (`ADDRESS not in caplog.text`).
+
+## Checked, no finding
+
+No new dependency, setting, collection or GCP import. No factory vocabulary in the code docs.
+Earlier slices' tests are green. Full type hints on the new functions.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- The red run of the 3b frozen tests is not available to this review. The suite was run once
+  here (156 passed). One probe test was run from the scratchpad, outside the repo, with the
+  repo's conftest.
+- No real Resend or Drive call. The claim that a Resend 5xx outage refuses replayed keys too is
+  an assumption about provider behavior, not a measurement.
+
+Nothing was blocked, no code was modified.
