@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     # the failure is only logged). Sent through the same Resend sender as the invitations.
     admin_email: str | None = None
 
+    # Seconds a prospection job holds the lease `leases/prospection` (one job at a time, all
+    # files). Past it, another job takes the lease over: keep it longer than the longest
+    # delivery (3 attempts, Drive and email retries included).
+    prospection_lease_seconds: float = Field(default=900, gt=0)
+
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"
 

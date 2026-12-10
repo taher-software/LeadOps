@@ -964,3 +964,191 @@ Suggestion:  Add le=50 to rows_today and pattern=r"^\d{4}-\d{2}-\d{2}$" to batch
   could not be confirmed or ruled out.
 
 Nothing was blocked, no code was modified.
+
+---
+
+# Slice 4b, lease and relaunch: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `627ce65` (diff against
+HEAD + untracked files), limited to slice 4b. Units observed: `async.firestore_lease`
+(`gcp/firestore.py`, `gcp/__init__.py`), `async.lease` (`globals/lease.py` new,
+`globals/enum/collection.py`, `core/config.py`, `.env.example`, `async_jobs/prospect_leads.py`),
+`api.relaunch` (`routers/leads/services.py`); technical tests `tests/gcp/test_firestore_lease.py`,
+`tests/async_jobs/test_prospect_leads_lease.py`. Read only: frozen
+`tests/acceptance/test_leads_prospection_lease.py` and `FakeTransaction` in `tests/fakes.py`.
+Inputs: BOM "Slice 4, continue" (contract Lease + Relaunch, triage, units 4b precisions, test
+precisions, gate.tests 4b note, correction "same holder may take it again was wrong").
+Frozen sha256 checked, all match the BOM: lease `f85e52be…9628`, fakes `4241a636…b0b3`,
+conftest `4aa194d5…03b9`, daily `bc91d3c0…ac0ff`. Full suite run here: **213 passed**; the
+lease tests (acceptance + both technical files) run a second time: 39 passed.
+google-cloud-firestore 2.34.1 installed; `firestore.transactional` / `async_transactional`
+exist there.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/gcp/firestore.py:1058-1103` | `_in_transaction`, `_acquire_lease_steps`, `_release_lease_steps`: the only real-SDK transaction code of the repo. Tested against the fake only, never against Firestore or the emulator. |
+| 2 | `backend/src/app/async_jobs/prospect_leads.py:226-240, 326-362` | Lease taken inside the backoff decorator (one lease per attempt), released in `finally`; the busy path that turns into 503 (findings 1, 2, 3). |
+| 3 | `backend/src/app/async_jobs/prospect_leads.py:587-608` | `_mark_failed` re-read: guards on status only (finding 4). |
+| 4 | `backend/src/app/routers/leads/services.py:16, 62-72` | `_can_relaunch`: 96 h on `updated_at`, clock `now()`. |
+| 5 | `backend/tests/fakes.py` (`FakeTransaction`) | Optimistic fake (abort at commit) vs Firestore's server-side locking: same outcome for these steps, but the fake does not reject a read after a write. |
+
+Behaviors no frozen test covers: the real Firestore transaction (sync and async, `Aborted`
+retries, attempts exhausted); a lease taken over while the first job still runs (C item);
+an acquire whose commit is applied but answered with an error (finding 3); two simultaneous
+relaunches of one stale file; a relaunch while a job of that file is about to write `failed`
+(C item, finding 4); the broker's behavior after a 503 (finding 1); a release that fails
+(technical test only).
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 0 | 1 | 4 | **93** / 100 |
+
+## Findings
+
+### 1. The busy 503 relies on broker retry settings nobody sets
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:226-240, 326-345 (LeaseBusy → None → 503)
+Severity:    warning
+Description: With N files, the N Cloud Tasks tasks of a working day are all scheduled at
+             09:00 Tunis. One takes the lease, the N-1 others spend 3 attempts (~1-3 s of
+             backoff.expo) and answer 503; whether they run later depends only on the queue's
+             retry config. A queue created with a low --max-attempts or a
+             --max-retry-duration drops the task after enough busy answers, and that file's
+             chain stops silently (no successor, no alert, no progress) until someone relaunches
+             it after 4 days. On the Pub/Sub side (launch, relaunch), a subscription with no
+             retry policy redelivers a 503 at once, so a launch during a long batch hammers the
+             worker until the push backoff kicks in. "Silent stop" is a harm the triage rule
+             names, and nothing in code or docs states the bounds the lease design assumes.
+Suggestion:  In orchestrator.readme (it needs this review), add to the checklist: the Cloud Tasks
+             queue with --max-attempts=-1 (unlimited) and no --max-retry-duration,
+             --min-backoff around 10s and --max-backoff 600s-3600s; the Pub/Sub subscription
+             with a retry policy (min 10s, max 600s). Add one line to the module docstring
+             ("Busy" paragraph) saying the broker must retry without a bound.
+```
+
+### 2. Normal contention is logged as an error
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:219-222 (_log_giveup)
+Severity:    info
+Description: A delivery that finds the lease busy three times ends in "Job attempts exhausted"
+             at ERROR with error_type LeaseBusy. At 09:00 with N files that is N-1 error logs
+             per retry wave, every working day, for an expected outcome. Error-based alerting
+             will fire daily and drown real exhaustions (Drive, Firestore, Cloud Tasks).
+Suggestion:  In _log_giveup, log at INFO (or WARNING) when details["exception"] is LeaseBusy,
+             with a distinct message ("Lease busy, delivery deferred"), and keep ERROR for
+             every other error type.
+```
+
+### 3. An acquire committed but reported as failed locks the lease for 15 minutes
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:236 (await _acquire_lease(job) outside the try)
+Severity:    info
+Description: If the transaction commit reaches Firestore but the call raises (deadline,
+             connection reset after the write), the lease now names job_id, yet the attempt
+             never enters the try, so it is not released. Since the lease is not re-entrant,
+             the next backoff attempt and every redelivery of that same message are refused
+             until expiry: every prospection job, all files, is blocked for up to
+             PROSPECTION_LEASE_SECONDS (900 s). It recovers on its own, and the trigger is rare.
+Suggestion:  Wrap the acquire: `try: await _acquire_lease(job) except LeaseBusy: raise except
+             Exception: await _release_lease(job); raise`. release_lease deletes only if the
+             holder is this job_id, so it is harmless when the commit did not happen.
+```
+
+### 4. The `failed` re-read cannot tell a relaunch of a running file
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:587-608 (_mark_failed)
+Severity:    info
+Description: The guard writes `failed` only if the re-read status is `running`. The new
+             relaunch path sets a stale `running` file to `running` again (only updated_at
+             changes), so a job that hits a functional failure just after such a relaunch still
+             writes `failed`; the relaunched job then finds the file failed and ignores it,
+             while the caller got 202. The read and write are also not one transaction. The BOM
+             classes this scenario C (not tested), so it is not a defect; the docstring's
+             "a stale read never overwrites another status" is accurate but narrower than the
+             2a finding 5 intent.
+Suggestion:  If it is ever wanted: write `failed` only if the re-read `updated_at` equals the
+             one read at the start of the job (a relaunch always moves it), or do the
+             read-compare-write in one Firestore transaction with the new `_in_transaction`.
+```
+
+### 5. Firestore contention is reported as a ValueError and never logged by the wrapper
+
+```text
+Location:    backend/src/app/gcp/firestore.py:1058-1083, 104-150 (_in_transaction under _operation)
+Severity:    info
+Description: When the SDK's transactional decorator exhausts its 5 attempts (contention), it
+             raises ValueError. The _operation decorator re-raises every ValueError without
+             logging, as input validation. The job then retries it as transient (correct), but
+             the only trace is the giveup log's error_type ValueError, indistinguishable from a
+             bad argument.
+Suggestion:  In _in_transaction (or acquire_lease / release_lease), catch the SDK's ValueError
+             raised from the transactional call and log it as "transaction aborted N times"
+             before re-raising; or re-raise it as exceptions.Aborted so _operation logs it as a
+             Firestore error.
+```
+
+## Points checked, no finding
+
+- **Transaction shape.** Each step generator does its one read (`doc_ref.get(transaction=tx)`)
+  before any write (`set` / `delete`), as Firestore requires. `steps_of(tx)` builds a fresh
+  generator per SDK attempt, so an `Aborted` retry re-reads. Async: `run_async` is an `async def`
+  under `async_transactional`; `AsyncTransaction.set/delete` are synchronous buffers, as used.
+  A refused acquire commits an empty transaction: allowed.
+- **Takeover and the expiry comparison.** Lease dates are stored as ISO strings with `Z`
+  (`model_dump(mode="json")`, the convention of every other document here). `fromisoformat`
+  reads `Z` on Python 3.12; both sides are aware, so the comparison is tz-safe. Naive or
+  unreadable `expires_at` counts as expired (never blocks forever). `expires_at <= now` → taken
+  over. Clocks: Cloud Run instances are NTP-synced; skew is negligible against 900 s.
+- **Non-re-entrant lease.** Two deliveries of one message (same job_id) are exclusive (frozen
+  test 6); backoff attempts can re-take it because each attempt releases in `finally`. Matches
+  the BOM correction.
+- **Release on every path.** Success, functional stop (`_stop` returns inside the try),
+  exception going to a backoff retry, exhaustion (each attempt released before backoff sleeps),
+  and `CancelledError` (the `finally` awaits the release once; `except Exception` in
+  `_release_lease` does not swallow cancellation). A refused or failed acquire is outside the
+  try, so it never releases someone else's lease (but see finding 3). Release checks the holder,
+  so a job that overran and was taken over does not delete the new holder's lease.
+- **Order lease → marker → cap → enqueue → marker write.** The marker is checked and written
+  under the lease, so a duplicate cannot pass the marker check while the first runs. Payload
+  validation precedes the lease (an invalid payload never blocks others).
+- **Lease longer than the job (C item).** Each attempt takes its own lease, so 900 s bounds one
+  attempt, not three: the `.env.example` / settings wording ("3 attempts") is conservative.
+  Overlap after 900 s stays possible as triaged; same rows, provider keys and the track dedupe.
+  Broker redeliveries during a long attempt (Pub/Sub ack deadline ≤ 600 s, Cloud Tasks dispatch
+  deadline 10 min) now get 503 instead of running in parallel: the intended gain.
+- **Relaunch.** 96 h compared with `now()` from `app.core.clock` (also used for the new
+  document's dates now). `_set_status` writes only `status` and `updated_at`, so `index`,
+  `batch_date`, `rows_today` survive and the daily cap is shared with the relaunch. Two
+  simultaneous relaunches publish two jobs: the lease serializes them, the second hits the cap
+  (or finds the file completed) and enqueues the same task id. Completed → 409, recent running
+  → 409.
+- **Lease document read.** The wrapper reads the lease as a raw dict, not through `Lease`: `gcp/`
+  does not import app models, and a damaged document is handled (treated as expired). The job
+  validates through `Lease` on write.
+- **Logs.** New logs carry job id/type, error type and the lease id `prospection`; no address,
+  CSV content or token.
+- **Seams.** `Collection.LEASES` in the collections enum; `PROSPECTION_LEASE_SECONDS` in
+  `core/config.py` (gt=0) and `.env.example`; no new dependency, GCP service or JobType; no
+  `google.cloud` import outside `gcp/`; docstrings match the behavior; no factory vocabulary in
+  the product code.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- The red runs of the 4b frozen tests are not available to this review; the suite was run here
+  (213 passed) and the lease tests a second time (39 passed).
+- No run against real Firestore or the emulator: the transaction behavior (server locking,
+  `Aborted`, attempts exhausted, async variant) is judged from the SDK source and the fake.
+- The Cloud Tasks queue and Pub/Sub subscription configurations are unknown (no deploy config in
+  the repo), so finding 1 is about what the code assumes, not a measured failure.
+- `README.md` (orchestrator.readme) is not written yet; it is pending on this review.
+
+Nothing was blocked, no code was modified.

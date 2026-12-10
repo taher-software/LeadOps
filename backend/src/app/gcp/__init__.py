@@ -29,6 +29,18 @@ loop, since an async client stays tied to the loop it first ran on).
 
 `AlreadyExists` is the error of a create whose document id is taken; import it from here.
 
+A lease (one holder at a time, until `expires_at`) is taken and released in one Firestore
+transaction each; taking it is refused while it is held and not expired, even by the same holder
+id unless `reentrant=True`; releasing deletes it only if `holder` still holds it:
+
+    db = get_async_firestore_client()
+    lease = {"holder": job_id, "expires_at": expires_at, ...}         # the lease document
+    if await db.acquire_lease("leases", "prospection", lease, now=now):
+        try:
+            ...
+        finally:
+            await db.release_lease("leases", "prospection", holder=job_id)
+
 The Pub/Sub getters read the project and topic from settings
 (`GOOGLE_CLOUD_PROJECT`, `PUBSUB_JOBS_TOPIC`). At shutdown, call `.close()`
 on any Pub/Sub client that was created, to flush queued messages.

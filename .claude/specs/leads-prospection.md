@@ -682,3 +682,57 @@ gate.code 4a, decisions of the developer (2026-12-09T19:16:55+01:00):
   conftest.py with the fixed clock frozen on 2026-12-09T20:32:40+01:00 (developer asked to commit after seeing the
   diff). New sha256: tests/conftest.py 4aa194d585a6f5c28fda51ce4e98dd4d5f99d392d2de1997ec870b8a581a03b9.
 - **gate.code 4a: validated** (the developer asked to commit, 2026-12-09T20:32:40+01:00).
+
+## Units, slice 4b
+
+Precisions (B, orchestrator):
+- Lease document `leases/prospection` (collection `Collection.LEASES`), model `Lease {holder: str,
+  expires_at, created_at, updated_at}` in globals/lease.py. Time read through `app.core.clock.now`.
+  Duration setting `PROSPECTION_LEASE_SECONDS` (default 900).
+- Firestore wrapper: two new methods running a transaction, `acquire_lease(collection, id,
+  holder, ttl) -> bool` (create if absent, take over if expired, refuse if held and not expired;
+  the same holder may take it again) and `release_lease(collection, id, holder) -> bool` (delete
+  only if the holder matches). Exact names left to the async unit; tests go through the job.
+- Job order: take the lease, then the marker check (2a decision), then everything as in 4a; the
+  lease is released in a `finally` (success, functional failure, exhausted retries). Busy: a
+  transient error, retried by backoff, then 503. A failure to release is logged; the lease expires.
+- Relaunch: running and `updated_at` older than 4 days (96 h, clock `now`) accepted like a failed
+  file (index kept, new job); otherwise 409 as today.
+- README checklist (orchestrator, after the code): Cloud Tasks queue and its settings and grants,
+  Pub/Sub subscription bounds, ADMIN_EMAIL, tzdata, first real run.
+
+| id | owner | files | depends_on | acceptance |
+|---|---|---|---|---|
+| test.lease | test | tests/acceptance/test_leads_prospection_lease.py (new); tests/fakes.py (FakeFirestore transaction support) and conftest.py extended only if needed, append only, diff shown before freezing | gate.code 4a gates | red for the right reason, twice |
+| gate.tests 4b | HUMAN | - | test.lease needs | explicit validation |
+| async.firestore_lease | async | gcp/firestore.py, gcp/__init__.py | gate.tests 4b gates | wrapper methods work against the fake |
+| async.lease | async | globals/lease.py (new), globals/enum/collection.py, core/config.py, .env.example, async_jobs/prospect_leads.py | async.firestore_lease needs | lease tests green, earlier ones unchanged |
+| api.relaunch | api | routers/leads/services.py | gate.tests 4b gates | relaunch tests green |
+| review.crosscut 4b | review | .claude/reviews/leads-prospection.md | build units observes | report written |
+| orchestrator.readme | orchestrator | README.md | review.crosscut 4b needs | checklist written |
+| gate.code 4b | HUMAN | - | - | explicit validation |
+
+Slice 4b, test precisions (orchestrator, B): a relaunch answers 202 like any launch; a released
+lease is a deleted document; "`failed` never overwrites a relaunched file" has no remaining
+scenario once the lease serializes the jobs (a relaunch needs a file failed or idle for 4 days):
+C item, not tested (the job still re-reads raw_leads before writing `failed`).
+
+gate.tests (4b): **open**. Validated explicitly by the developer on 2026-12-10T11:44:49+01:00 ("implémente", after a
+Plannotator question on test 1 line 115, answered; no comment added). Frozen sha256:
+- tests/acceptance/test_leads_prospection_lease.py: f85e52be909c905c367ce999c7a4d66fc371f52503bb0027b9d1d45054da9628
+- tests/fakes.py: 4241a6363f9f1f90b54d56eb55a64f81b8268e166f40ac0037c7f916a88bd0b3
+- unchanged: conftest 4aa194d5…, daily bc91d3c0…, launch, receive, send 0746f103…, track, no_duplicate, pytest.ini
+Correction of a 4b precision (orchestrator, from the build): "the same holder may take it again"
+was wrong. Two deliveries of one message share the job_id, so a re-entrant lease let both run
+(frozen test 6). An unexpired lease is refused to every holder; each attempt releases it in its
+`finally`, so backoff retries can take it again. The wrapper keeps an opt-in `reentrant=False`.
+
+gate.code 4b, decisions of the developer (2026-12-10T12:06:39+01:00):
+- Review warning 1 (bounded queue drops busy tasks): covered by the README checklist (unlimited
+  attempts on the Cloud Tasks queue, retry policy on the Pub/Sub subscription).
+- **D1** ("logs propres, blocage rare de 15 min"): info 2 applied (a busy lease is logged at INFO,
+  not as an ERROR "attempts exhausted"); info 5 applied (a Firestore transaction exhausted by
+  contention is logged as a transient error); info 3 not applied: a lease taken whose answer is
+  lost blocks prospection up to 15 min, accepted (C item).
+- Info 4 (`failed` over a file relaunched after 4 days): C item, unchanged.
+- **gate.code 4b: validated** (the developer asked to commit, 2026-12-10T16:10:31+01:00).

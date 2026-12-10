@@ -440,3 +440,143 @@ class FakeCloudTasks:
             "body": json.loads(task.http_request.body),
         }
         return tasks_v2.Task(name=task.name)
+
+
+import threading  # noqa: E402  (appended with Firestore transactions and deletes, slice 4b)
+
+_COMMIT_LOCK = threading.Lock()
+
+
+def _reply(client: FakeClient, call: Any, *args: Any) -> Any:
+    """Answer at once in sync mode, through an awaitable in async mode (as FakeDocument._run)."""
+    if not client.is_async:
+        return call(*args)
+
+    async def reply() -> Any:
+        return call(*args)
+
+    return reply()
+
+
+class FakeTransaction:
+    """A Firestore transaction, driven by the SDK's own `transactional` / `async_transactional`
+    decorators (they call `_begin`, `_commit`, `_rollback`, `_clean_up`).
+
+    Reads made through the transaction (`ref.get(transaction=...)`, `get`, `get_all`) are
+    remembered; writes (`create`, `set`, `update`, `delete`) are buffered and applied together
+    at commit. If a document read has changed since (another job wrote it), the commit is
+    answered `Aborted` and the decorator runs the function again, as Firestore does. At commit,
+    `create` of an existing document fails with `AlreadyExists`, `update` of a missing one with
+    `NotFound`, and nothing is written.
+    """
+
+    def __init__(self, client: FakeClient, max_attempts: int = 5, read_only: bool = False) -> None:
+        self._client, self._max_attempts, self._read_only = client, max_attempts, read_only
+        self._id: bytes | None = None
+        self._begun = 0
+        self._reads: dict[str, dict[str, Any] | None] = {}
+        self._writes: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    @property
+    def in_progress(self) -> bool:
+        return self._id is not None
+
+    def _clean_up(self) -> None:
+        self._id, self._reads, self._writes = None, {}, []
+
+    def _begin(self, retry_id: bytes | None = None) -> Any:
+        def begin() -> None:
+            if self.in_progress:
+                raise ValueError("transaction already begun")
+            self._begun += 1
+            self._id = f"transaction-{id(self)}-{self._begun}".encode()
+
+        return _reply(self._client, begin)
+
+    def _commit(self) -> Any:
+        return _reply(self._client, self._apply)
+
+    def _rollback(self) -> Any:
+        return _reply(self._client, self._clean_up)
+
+    def _read(self, path: str) -> FakeSnapshot:
+        data = self._client.store.get(path)
+        self._reads.setdefault(path, copy.deepcopy(data))
+        return FakeSnapshot(path, data)
+
+    def get(self, ref: "FakeDocument", **kwargs: Any) -> Any:
+        """A stream of one snapshot: an iterator in sync mode, an async iterator in async mode."""
+        return self.get_all([ref])
+
+    def get_all(self, refs: list["FakeDocument"], **kwargs: Any) -> Any:
+        if not self._client.is_async:
+            return iter([self._read(ref._path) for ref in refs])
+
+        async def stream_of(snapshots: list[FakeSnapshot]) -> Any:
+            for snapshot in snapshots:
+                yield snapshot
+
+        async def reply() -> Any:
+            return stream_of([self._read(ref._path) for ref in refs])
+
+        return reply()
+
+    def create(self, ref: "FakeDocument", data: dict[str, Any]) -> None:
+        self._writes.append(("create", ref._path, copy.deepcopy(data)))
+
+    def set(self, ref: "FakeDocument", data: dict[str, Any], merge: bool = False) -> None:
+        self._writes.append(("merge" if merge else "set", ref._path, copy.deepcopy(data)))
+
+    def update(self, ref: "FakeDocument", data: dict[str, Any], **kwargs: Any) -> None:
+        self._writes.append(("update", ref._path, copy.deepcopy(data)))
+
+    def delete(self, ref: "FakeDocument", **kwargs: Any) -> None:
+        self._writes.append(("delete", ref._path, None))
+
+    def _apply(self) -> list[Any]:
+        if not self.in_progress:
+            raise ValueError("no transaction in progress")
+        documents = self._client.store.documents
+        with _COMMIT_LOCK:
+            for path, seen in self._reads.items():
+                if documents.get(path) != seen:
+                    raise exceptions.Aborted(f"{path} changed during the transaction")
+            after: dict[str, dict[str, Any] | None] = {}
+            for kind, path, data in self._writes:
+                current = after[path] if path in after else copy.deepcopy(documents.get(path))
+                if kind == "create" and current is not None:
+                    raise exceptions.AlreadyExists(path)
+                if kind == "update" and current is None:
+                    raise exceptions.NotFound(path)
+                if kind in ("update", "merge") and current is not None:
+                    after[path] = {**current, **(data or {})}
+                else:
+                    after[path] = data
+            for path, data in after.items():
+                if data is None:
+                    documents.pop(path, None)
+                else:
+                    documents[path] = data
+        self._clean_up()
+        return []
+
+
+def _transaction(self: FakeClient, **kwargs: Any) -> FakeTransaction:
+    return FakeTransaction(self, **kwargs)
+
+
+def _get_document(self: FakeDocument, transaction: FakeTransaction | None = None, **kwargs: Any) -> Any:
+    """`get()` as before; `get(transaction=...)` reads through the transaction."""
+    if transaction is None:
+        return self._run(self._get)
+    return self._run(transaction._read, self._path)
+
+
+def _delete_document(self: FakeDocument, **kwargs: Any) -> Any:
+    """Firestore's `delete()`: removes the document; deleting a missing one is not an error."""
+    return self._run(lambda: self._client.store.documents.pop(self._path, None) and None)
+
+
+FakeClient.transaction = _transaction  # type: ignore[attr-defined]
+FakeDocument.get = _get_document  # type: ignore[method-assign]
+FakeDocument.delete = _delete_document  # type: ignore[attr-defined]

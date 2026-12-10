@@ -9,7 +9,18 @@ Working day: Monday to Friday, no holidays.
 
 Payload: `ProspectLeadsPayload {file_id}`.
 
-Behavior:
+Lease (one prospection job at a time, all files): before anything else (the completion marker
+included), the job takes the lease `leases/prospection` (`Lease {holder: job_id, expires_at,
+created_at, updated_at}`), valid `PROSPECTION_LEASE_SECONDS` (default 900 s, longer than the
+longest delivery). Taking it is one Firestore transaction: it is taken when absent or expired
+(a lease left by a crashed job is taken over), refused while another delivery holds it, even one
+of the same message (same `job_id`). Refused: a transient error (`LeaseBusy`), retried like any
+other, then answered 503 so that the broker delivers the message again later (logged at INFO,
+"Lease busy", not as an error). Each attempt that took it releases it at its end, whatever the
+outcome (success, functional failure, an error that goes to a retry or exhausts the attempts):
+the document is deleted only if this job still holds it. A failure to release is logged and changes nothing else; the lease then expires on its own.
+
+Behavior (under the lease):
     1. A redelivered message whose marker `job_runs/{job_id}` is done, or a message for a file
        whose `raw_leads/{file_id}` is not `running`, is answered `data {file_id}`, nothing done.
        Daily cap reached (`batch_date` is today and `rows_today` >= 50), or a non-working day
@@ -55,8 +66,11 @@ Behavior:
        day. A completed or failed file enqueues nothing; a relaunch restarts the chain.
     9. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
        the rows of the batch with no accepted email.
+    Marking a file `failed` (functional failures below) reads `raw_leads` again first and writes
+    only if the file is still `running`: a stale read never overwrites another status.
 
-Idempotency: the job key is `job_id` (completion marker, checked first). The email key is the
+Idempotency: the job key is `job_id` (completion marker, checked first under the lease, so two
+deliveries of one message never run at the same time). The email key is the
 sha256 of the normalized address: a retry sends the batch again with the same keys and bodies,
 and the provider answers the emails already accepted without sending them twice (24 h window).
 `raw_leads` is only written at the end of the batch, so a retry restarts from the same `index`.
@@ -84,7 +98,7 @@ Failure modes:
       that it can be corrected and launched again, then an alert is emailed to `ADMIN_EMAIL`
       (`send_admin_alert`: never raises, logged only when the setting is unset or the send fails;
       idempotency key from `job_id`).
-    - Transient (any other error: Drive, a track file update answered 404 included, Firestore,
+    - Transient (any other error: the lease held by another delivery, Drive, a track file update answered 404 included, Firestore,
       provider outage, rate limit, timeout, a failed write of `failed` included, the enqueue of
       the next batch refused by Cloud Tasks): 3 attempts. An enqueue failure comes after
       `raw_leads` is written: the attempts that follow hit the daily cap and only enqueue.
@@ -93,6 +107,7 @@ Failure modes:
       again).
     - Exhausted: returns None and the message is redelivered; the file stays `running` (at the
       same `index`, unless only the enqueue failed: then the redelivery enqueues without sending).
+      The lease is released by each attempt, so the redelivery or another file is not blocked.
 
 Nothing from the CSV (addresses included) nor any email token or body is logged, returned or
 put in an error, except counts.
@@ -132,6 +147,7 @@ from ..globals.enum import Collection, JobType, Status
 from ..globals.error import Error, FunctionalJobError
 from ..globals.job_message import JobMessage
 from ..globals.job_run import JobRun, JobRunStatus
+from ..globals.lease import Lease
 from ..globals.raw_leads import RawLeads, RawLeadsStatus
 from ..globals.response import ApiResponse
 from .payloads import ProspectLeadsPayload
@@ -173,6 +189,8 @@ TUNIS = ZoneInfo("Africa/Tunis")
 NEXT_BATCH_TIME = time(9, 0)
 # Working days: Monday (0) to Friday (4), no holidays.
 LAST_WORKING_WEEKDAY = 4
+# Document id of the lease in `leases`: one prospection job at a time, all files.
+LEASE_ID = "prospection"
 # Separators that never appear in a usable address (often several addresses in one cell).
 # Whitespace of any kind is refused separately, with str.isspace.
 FORBIDDEN_ADDRESS_CHARACTERS = frozenset(",;/")
@@ -194,8 +212,16 @@ _TRACK_REFUSED = (
 type Lead = dict[str, str | None]
 
 
+class LeaseBusy(Exception):
+    """Another prospection job holds the lease: transient, retried, then redelivered (503)."""
+
+
 def _log_giveup(details: Any) -> None:
     job: JobMessage = details["args"][0]
+    if isinstance(details["exception"], LeaseBusy):
+        # Expected while another file runs: not an error, the broker delivers it again later.
+        logger.info("Lease busy, the message will be redelivered", extra=_log_fields(job))
+        return
     error_type = type(details["exception"]).__name__
     logger.error("Job attempts exhausted", extra=_log_fields(job) | {"error_type": error_type})
 
@@ -211,6 +237,15 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
     except ValidationError as e:
         return _failed(job, type(e).__name__, "The payload of the job is invalid")
 
+    await _acquire_lease(job)
+    try:
+        return await _prospect(job, file_id)
+    finally:
+        await _release_lease(job)
+
+
+async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
+    """Steps 1 to 9 of the module docstring, run while the job holds the lease."""
     raw_leads = None if await _is_done(job) else await _get_raw_leads(file_id)
     if raw_leads is None or raw_leads.status != RawLeadsStatus.RUNNING:
         logger.info("Job ignored: already done, or file not running", extra=_log_fields(job))
@@ -290,6 +325,45 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
     not_sent = len(batch) - sent
     logger.info("Job done", extra=_log_fields(job) | {"sent": sent, "not_sent": not_sent})
     return ApiResponse(data={"file_id": file_id, "sent": sent, "not_sent": not_sent})
+
+
+async def _acquire_lease(job: JobMessage) -> None:
+    """Take the lease `leases/prospection` for this job, until now + PROSPECTION_LEASE_SECONDS.
+
+    Raises:
+        LeaseBusy: If another job holds it and it has not expired (transient: retried).
+    """
+    moment = now()
+    seconds = get_settings().prospection_lease_seconds
+    lease = Lease(
+        holder=job.job_id,
+        expires_at=moment + timedelta(seconds=seconds),
+        created_at=moment,
+        updated_at=moment,
+    )
+    acquired = await get_async_firestore_client().acquire_lease(
+        Collection.LEASES, LEASE_ID, lease.model_dump(mode="json"), now=moment
+    )
+    if not acquired:
+        logger.info("Lease held by another job, attempt deferred", extra=_log_fields(job))
+        raise LeaseBusy("Another prospection job holds the lease")
+
+
+async def _release_lease(job: JobMessage) -> None:
+    """Release the lease if this job still holds it; a failure is logged, never raised.
+
+    The outcome of the attempt (answer, error for a retry) goes on whatever happens here: a lease
+    that is not released expires after PROSPECTION_LEASE_SECONDS.
+    """
+    try:
+        await get_async_firestore_client().release_lease(
+            Collection.LEASES, LEASE_ID, holder=job.job_id
+        )
+    except Exception as e:  # noqa: BLE001 - the attempt's outcome must go on; the lease expires.
+        logger.error(
+            "Lease not released, it expires on its own",
+            extra=_log_fields(job) | {"error_type": type(e).__name__},
+        )
 
 
 async def _is_done(job: JobMessage) -> bool:
@@ -514,9 +588,20 @@ async def _save_progress(
     )
 
 
-async def _mark_failed(raw_leads: RawLeads) -> None:
-    """Change the status and `updated_at` only."""
-    failed = raw_leads.model_copy(
+async def _mark_failed(job: JobMessage, raw_leads: RawLeads) -> None:
+    """Change the status and `updated_at` only, if the file is still `running`.
+
+    The document is read again first: the value read at the start of the job may be stale, and
+    `failed` must never overwrite a file that is no longer running.
+    """
+    document = await get_async_firestore_client().get_document(
+        Collection.RAW_LEADS, raw_leads.file_id
+    )
+    current = None if document is None else RawLeads.model_validate(document)
+    if current is None or current.status != RawLeadsStatus.RUNNING:
+        logger.warning("File no longer running, not marked failed", extra=_log_fields(job))
+        return
+    failed = current.model_copy(
         update={"status": RawLeadsStatus.FAILED, "updated_at": now()}
     )
     await get_async_firestore_client().update_document(
@@ -543,7 +628,7 @@ async def _stop(
     job: JobMessage, raw_leads: RawLeads, error: FunctionalJobError, reason: AlertReason
 ) -> ApiResponse:
     """Mark the file failed, alert the admin (never raises), answer FAILED without retry."""
-    await _mark_failed(raw_leads)
+    await _mark_failed(job, raw_leads)
     await send_admin_alert(
         file_id=raw_leads.file_id, reason=reason, job_id=job.job_id, detail=str(error)
     )

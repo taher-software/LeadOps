@@ -66,3 +66,10 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 4a daily | code corrections | agents | 2026-12-09T19:43:33+01:00 | 2026-12-09T19:49:13+01:00 | ? | 1 |
 | leads-prospection | 4a daily | test corrections | agents | 2026-12-09T19:49:13+01:00 | 2026-12-09T19:50:39+01:00 | ? | 2 |
 | leads-prospection | 4a daily | tests review | developer | 2026-12-09T19:50:39+01:00 | 2026-12-09T20:32:40+01:00 | ? | 2 |
+| leads-prospection | 4b lease | tests written | agents | 2026-12-09T20:33:17+01:00 | 2026-12-09T20:37:51+01:00 | ? | 0 |
+| leads-prospection | 4b lease | tests review | developer | 2026-12-09T20:37:51+01:00 | 2026-12-10T11:44:49+01:00 | ? | 0 |
+| leads-prospection | 4b lease | implementation | agents | 2026-12-10T11:44:49+01:00 | 2026-12-10T11:50:09+01:00 | ? | 0 |
+| leads-prospection | 4b lease | cross-cutting review | agents | 2026-12-10T11:50:09+01:00 | 2026-12-10T11:53:40+01:00 | ? | 0 |
+| leads-prospection | 4b lease | code review | developer | 2026-12-10T11:54:02+01:00 | 2026-12-10T12:06:39+01:00 | ? | 0 |
+| leads-prospection | 4b lease | code corrections | agents | 2026-12-10T12:06:39+01:00 | 2026-12-10T12:07:45+01:00 | ? | 1 |
+| leads-prospection | 4b lease | code review | developer | 2026-12-10T12:07:45+01:00 | 2026-12-10T16:10:31+01:00 | ? | 1 |
