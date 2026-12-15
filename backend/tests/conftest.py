@@ -218,3 +218,74 @@ def fixed_clock(monkeypatch: pytest.MonkeyPatch) -> datetime:
         if getattr(module, "now", None) is real_now:
             monkeypatch.setattr(module, "now", fixed_now)
     return FIXED_NOW
+
+
+import openai  # noqa: E402  (appended with the LLM and page fakes, slice 5a)
+
+from tests.fakes import FakeOpenAI, FakePages  # noqa: E402
+
+LLM_SETTINGS = {
+    "OPENAI_API_KEY": "sk-test-fake-key",
+    "LLM_MODEL_SMALL": "test-model-small",
+    "LLM_MODEL_MEDIUM": "test-model-medium",
+    "LLM_MODEL_LARGE": "test-model-large",
+    "LLM_TIMEOUT": "30",
+}
+_REAL_ASYNC_OPENAI = openai.AsyncOpenAI
+
+
+def _clear_llm_caches() -> None:
+    """Forget the settings and the cached LLM clients (`app.llm`, once it exists)."""
+    get_settings.cache_clear()
+    if importlib.util.find_spec("app.llm") is not None:
+        module = importlib.import_module("app.llm")
+        for name in ("get_job_llm_client", "get_endpoint_llm_client"):
+            getter = getattr(module, name, None)
+            if hasattr(getter, "cache_clear"):
+                getter.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def llm_fake(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeOpenAI]:
+    """OpenAI configured with fake settings and faked below the SDK: every `AsyncOpenAI` built by
+    the app (as seen from app.llm.client, or `openai.AsyncOpenAI`) is the real SDK client on an
+    in-memory transport. By default the AI finds nothing (null answer), so a row without email
+    in any suite gets no email, as before slice 5.
+    """
+    fake = FakeOpenAI()
+
+    def async_openai(*args: Any, **kwargs: Any) -> openai.AsyncOpenAI:
+        fake.clients.append({k: kwargs.get(k) for k in ("max_retries", "timeout")})
+        kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
+        return _REAL_ASYNC_OPENAI(*args, **kwargs)
+
+    for name, value in LLM_SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(openai, "AsyncOpenAI", async_openai)
+    if importlib.util.find_spec("app.llm") is not None:
+        if importlib.util.find_spec("app.llm.client") is not None:
+            client_module = importlib.import_module("app.llm.client")
+            monkeypatch.setattr(client_module, "AsyncOpenAI", async_openai, raising=False)
+    _clear_llm_caches()
+    yield fake
+    _clear_llm_caches()
+
+
+@pytest.fixture(autouse=True)
+def web_pages(monkeypatch: pytest.MonkeyPatch) -> FakePages:
+    """The page fetcher of app.core.web_page (once it exists) replaced by in-memory pages: its
+    getter `get_page_fetcher` is replaced there and in every loaded `app.*` module that imported
+    it. No page is known by default: a fetch answers None.
+    """
+    fake = FakePages()
+    if importlib.util.find_spec("app.core.web_page") is None:
+        return fake
+    real_getter = importlib.import_module("app.core.web_page").get_page_fetcher
+
+    def get_page_fetcher() -> FakePages:
+        return fake
+
+    for module in [m for name, m in list(sys.modules.items()) if name.split(".")[0] == "app"]:
+        if getattr(module, "get_page_fetcher", None) is real_getter:
+            monkeypatch.setattr(module, "get_page_fetcher", get_page_fetcher)
+    return fake

@@ -73,3 +73,12 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 4b lease | code review | developer | 2026-12-10T11:54:02+01:00 | 2026-12-10T12:06:39+01:00 | ? | 0 |
 | leads-prospection | 4b lease | code corrections | agents | 2026-12-10T12:06:39+01:00 | 2026-12-10T12:07:45+01:00 | ? | 1 |
 | leads-prospection | 4b lease | code review | developer | 2026-12-10T12:07:45+01:00 | 2026-12-10T16:10:31+01:00 | ? | 1 |
+| leads-prospection | 5 find email | contract | agents | 2026-12-10T16:13:07+01:00 | 2026-12-10T16:13:33+01:00 | ? | 0 |
+| leads-prospection | 5 find email | triage answers | developer | 2026-12-10T16:13:33+01:00 | 2026-12-10T16:44:32+01:00 | ? | 0 |
+| leads-prospection | 5a found | tests | agents | 2026-12-10T16:44:32+01:00 | 2026-12-10T16:50:48+01:00 | ? | 0 |
+| leads-prospection | 5a found | tests review | developer | 2026-12-10T16:50:48+01:00 | 2026-12-11T16:06:06+01:00 | ? | 0 |
+| leads-prospection | 5a found | implementation | agents | 2026-12-11T16:06:06+01:00 | 2026-12-11T16:17:27+01:00 | ? | 0 |
+| leads-prospection | 5a found | cross-cutting review | agents | 2026-12-11T16:17:27+01:00 | 2026-12-11T16:21:36+01:00 | ? | 0 |
+| leads-prospection | 5a found | code review | developer | 2026-12-11T16:21:36+01:00 | 2026-12-14T16:39:30+01:00 | ? | 0 |
+| leads-prospection | 5a found | code corrections | agents | 2026-12-14T16:39:30+01:00 | 2026-12-14T16:40:38+01:00 | ? | 1 |
+| leads-prospection | 5a found | code review | developer | 2026-12-14T16:40:38+01:00 | 2026-12-15T22:02:03+01:00 | ? | 1 |

@@ -580,3 +580,217 @@ def _delete_document(self: FakeDocument, **kwargs: Any) -> Any:
 FakeClient.transaction = _transaction  # type: ignore[attr-defined]
 FakeDocument.get = _get_document  # type: ignore[method-assign]
 FakeDocument.delete = _delete_document  # type: ignore[attr-defined]
+
+
+from collections.abc import Iterable  # noqa: E402  (appended with queries and the LLM fake, slice 5a)
+
+import httpx  # noqa: E402
+
+_OPERATORS: dict[str, Any] = {
+    "==": lambda field, value: field == value,
+    "!=": lambda field, value: field != value,
+    "<": lambda field, value: field is not None and field < value,
+    "<=": lambda field, value: field is not None and field <= value,
+    ">": lambda field, value: field is not None and field > value,
+    ">=": lambda field, value: field is not None and field >= value,
+    "in": lambda field, value: field in value,
+}
+
+
+class FakeQuery:
+    """A Firestore query on one collection: `where(filter=FieldFilter(...))`, `select`, `limit`,
+    then `stream()` (an iterator in sync mode, an async iterator in async mode) or `get()`.
+    Documents come in id order; `select` keeps the whole document (the callers read ids only).
+    """
+
+    def __init__(
+        self, client: FakeClient, name: str, filters: tuple[Any, ...] = (), size: int | None = None
+    ) -> None:
+        self._client, self._name, self._filters, self._size = client, name, filters, size
+
+    def where(self, *args: Any, filter: Any = None, **kwargs: Any) -> "FakeQuery":
+        if filter is None or filter.op_string not in _OPERATORS:
+            raise NotImplementedError("FakeQuery supports where(filter=FieldFilter(...)) only")
+        return FakeQuery(self._client, self._name, (*self._filters, filter), self._size)
+
+    def select(self, field_paths: Iterable[str]) -> "FakeQuery":
+        return self
+
+    def limit(self, count: int) -> "FakeQuery":
+        return FakeQuery(self._client, self._name, self._filters, count)
+
+    def _snapshots(self) -> list[FakeSnapshot]:
+        documents = self._client.store.documents
+        found = [
+            FakeSnapshot(path, copy.deepcopy(data))
+            for path, data in sorted(documents.items())
+            if path.rsplit("/", 1)[0] == self._name
+            and all(
+                _OPERATORS[f.op_string](data.get(f.field_path), f.value) for f in self._filters
+            )
+        ]
+        return found if self._size is None else found[: self._size]
+
+    def stream(self, *args: Any, **kwargs: Any) -> Any:
+        if not self._client.is_async:
+            return iter(self._snapshots())
+
+        async def stream_of(snapshots: list[FakeSnapshot]) -> Any:
+            for snapshot in snapshots:
+                yield snapshot
+
+        return stream_of(self._snapshots())
+
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        return _reply(self._client, self._snapshots)
+
+
+class FakeBatch:
+    """A Firestore write batch: writes buffered, applied together at `commit()`."""
+
+    def __init__(self, client: FakeClient) -> None:
+        self._client = client
+        self._writes: list[tuple[str, "FakeDocument", dict[str, Any] | None]] = []
+
+    def create(self, ref: "FakeDocument", data: dict[str, Any]) -> None:
+        self._writes.append(("create", ref, data))
+
+    def set(self, ref: "FakeDocument", data: dict[str, Any], merge: bool = False) -> None:
+        self._writes.append(("merge" if merge else "set", ref, data))
+
+    def update(self, ref: "FakeDocument", data: dict[str, Any], **kwargs: Any) -> None:
+        self._writes.append(("update", ref, data))
+
+    def delete(self, ref: "FakeDocument", **kwargs: Any) -> None:
+        self._writes.append(("delete", ref, None))
+
+    def _apply(self) -> list[Any]:
+        documents = self._client.store.documents
+        for kind, ref, data in self._writes:
+            if kind == "create":
+                ref._create(data)
+            elif kind == "set":
+                ref._set(data)
+            elif kind == "update":
+                ref._update(data)
+            elif kind == "merge":
+                documents[ref._path] = {**documents.get(ref._path, {}), **copy.deepcopy(data)}
+            else:
+                documents.pop(ref._path, None)
+        self._writes = []
+        return []
+
+    def commit(self, *args: Any, **kwargs: Any) -> Any:
+        return _reply(self._client, self._apply)
+
+
+def _collection_query(self: FakeCollection) -> FakeQuery:
+    return FakeQuery(self._client, self._name)
+
+
+def _get_all(self: FakeClient, refs: list["FakeDocument"], **kwargs: Any) -> Any:
+    """Snapshots of these documents: an iterator in sync mode, an async iterator in async mode."""
+    snapshots = [ref._get() for ref in refs]
+    if not self.is_async:
+        return iter(snapshots)
+
+    async def stream_of() -> Any:
+        for snapshot in snapshots:
+            yield snapshot
+
+    return stream_of()
+
+
+FakeCollection.where = lambda self, *a, **k: _collection_query(self).where(*a, **k)  # type: ignore[attr-defined]
+FakeCollection.select = lambda self, *a, **k: _collection_query(self).select(*a, **k)  # type: ignore[attr-defined]
+FakeCollection.limit = lambda self, *a, **k: _collection_query(self).limit(*a, **k)  # type: ignore[attr-defined]
+FakeCollection.stream = lambda self, *a, **k: _collection_query(self).stream(*a, **k)  # type: ignore[attr-defined]
+FakeCollection.get = lambda self, *a, **k: _collection_query(self).get(*a, **k)  # type: ignore[attr-defined]
+FakeClient.batch = lambda self: FakeBatch(self)  # type: ignore[attr-defined]
+FakeClient.get_all = _get_all  # type: ignore[attr-defined]
+
+
+class FakeOpenAI:
+    """OpenAI's Responses API (`POST /v1/responses`), answered below the real `openai` SDK: the
+    SDK builds the request and parses the answer itself (structured output, usage, errors).
+
+    `answers`: company name -> the structured output `{email, source_url}` the AI returns for a
+    request whose input mentions that company; no match: `{email: null, source_url: null}`.
+    `calls`: every request received, as dicts with `model`, `tools` (the tool types),
+    `max_output_tokens` and `input` (the input as text).
+    `clients`: the options of every SDK client built (`max_retries`, `timeout`).
+    """
+
+    NOTHING_FOUND = {"email": None, "source_url": None}
+
+    def __init__(self) -> None:
+        self.answers: dict[str, dict[str, str | None]] = {}
+        self.calls: list[dict[str, Any]] = []
+        self.clients: list[dict[str, Any]] = []
+
+    def answer(self, company: str, email: str | None, source_url: str | None) -> None:
+        """The AI answers this address and source page for this company."""
+        self.answers[company] = {"email": email, "source_url": source_url}
+
+    def searched(self, company: str) -> int:
+        """Number of requests made for this company."""
+        return sum(company in call["input"] for call in self.calls)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Stand-in for the HTTP transport of the SDK client."""
+        if request.method != "POST" or not request.url.path.endswith("/responses"):
+            raise AssertionError(f"unexpected OpenAI call: {request.method} {request.url}")
+        body = json.loads(request.content)
+        text = json.dumps(body.get("input"), ensure_ascii=False)
+        self.calls.append({
+            "model": body.get("model"),
+            "tools": [tool.get("type") for tool in body.get("tools") or []],
+            "max_output_tokens": body.get("max_output_tokens"),
+            "input": text,
+        })
+        output = next(
+            (found for company, found in self.answers.items() if company in text),
+            self.NOTHING_FOUND,
+        )
+        return httpx.Response(200, json=self._response(body, json.dumps(output), len(self.calls)))
+
+    @staticmethod
+    def _response(body: dict[str, Any], text: str, number: int) -> dict[str, Any]:
+        """A completed response, as recorded from the API: a web search, then the message."""
+        return {
+            "id": f"resp_test_{number}", "object": "response", "created_at": 1765270800,
+            "status": "completed", "model": body.get("model"), "parallel_tool_calls": True,
+            "tool_choice": "auto", "tools": body.get("tools") or [],
+            "output": [
+                {
+                    "type": "web_search_call", "id": f"ws_test_{number}", "status": "completed",
+                    "action": {"type": "search", "query": "company contact"},
+                },
+                {
+                    "type": "message", "id": f"msg_test_{number}", "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                },
+            ],
+            "usage": {
+                "input_tokens": 120, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 150,
+            },
+        }
+
+
+class FakePages:
+    """The web pages the AI cites, as the job's page fetcher sees them.
+
+    `pages`: url -> page text; any other url is not fetched (None, as on a refusal or error).
+    `fetched`: every url asked, in order.
+    """
+
+    def __init__(self) -> None:
+        self.pages: dict[str, str] = {}
+        self.fetched: list[str] = []
+
+    async def fetch(self, url: str) -> str | None:
+        self.fetched.append(url)
+        return self.pages.get(url)

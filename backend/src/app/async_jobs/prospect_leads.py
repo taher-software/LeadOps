@@ -21,8 +21,9 @@ outcome (success, functional failure, an error that goes to a retry or exhausts 
 the document is deleted only if this job still holds it. A failure to release is logged and changes nothing else; the lease then expires on its own.
 
 Behavior (under the lease):
-    1. A redelivered message whose marker `job_runs/{job_id}` is done, or a message for a file
-       whose `raw_leads/{file_id}` is not `running`, is answered `data {file_id}`, nothing done.
+    1. A redelivered message whose marker `job_runs/{job_id}` is done (its email search
+       checkpoints are cleared again), or a message for a file whose `raw_leads/{file_id}` is not
+       `running`, is answered `data {file_id}`, nothing else done.
        Daily cap reached (`batch_date` is today and `rows_today` >= 50), or a non-working day
        (Saturday, Sunday: every delivery, a launch included, waits for Monday 09:00): nothing is
        read, sent or written to `raw_leads`; the next batch is enqueued (step 8, same task id: no
@@ -37,6 +38,18 @@ Behavior (under the lease):
     4. Batch: from row `index` (`index` of `raw_leads`), at most 50 rows, and at most
        `50 - rows_today` when `batch_date` is today (daily cap: 50 rows per file per day). Every
        row of the batch counts in the 50, whether an email is sent or not.
+    4b. Email search, before any email of the batch: each row whose `email` is empty after
+       trimming and whose `denomination` is not is searched by the `find_email` agent (AI web
+       search, address kept only when written on the page it cites), with its 1-based row
+       number in the file. At most MAX_CONCURRENT_SEARCHES (10) searches run at the same time,
+       so that up to 50 fit the push deadline and the lease. A found address becomes the row's
+       address for step 5 and is written in the `email` column of its track row (the only source
+       value the job changes); no address found: not sent, `email` left empty. A row with a
+       filled `email` (valid or not), or with neither `email` nor `denomination`, is not
+       searched. Each search is checkpointed (`llm_checkpoints/{job_id}:{row}`), so a retry of
+       the job pays no search twice; the checkpoints are cleared after the completion marker on
+       every successful exit (step 9, daily cap, non-working day, marker already found), never
+       on a failed one.
     5. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
        exactly one `@`, any whitespace (tab and non-breaking space included), `,`, `;` or `/`,
        nothing before the `@`, no `.` in the domain, or a domain starting or ending with `.`) is
@@ -64,7 +77,7 @@ Behavior (under the lease):
        (same payload, new `job_id`) posted to `/cloud_task` at 09:00 in Tunis on the next working
        day (Friday, Saturday, Sunday: Monday), task id `prospect-{file_id}-{YYYY-MM-DD}` of that
        day. A completed or failed file enqueues nothing; a relaunch restarts the chain.
-    9. Stores the completion marker and answers `data {file_id, sent, not_sent}`, `not_sent` being
+    9. Stores the completion marker, clears the email search checkpoints, and answers `data {file_id, sent, not_sent}`, `not_sent` being
        the rows of the batch with no accepted email.
     Marking a file `failed` (functional failures below) reads `raw_leads` again first and writes
     only if the file is still `running`: a stale read never overwrites another status.
@@ -91,7 +104,11 @@ Failure modes:
       no `email` or `sent` column), not editable by the Drive account (`canEdit` false), or in
       conflict (several files with its name), all found before any email and leaving every
       track file untouched; email sender misconfigured (`EmailConfigError`: a missing setting, a
-      rejected key or sender), which stops the batch (the rows before it are tracked); the final write of the track file refused
+      rejected key or sender), which stops the batch (the rows before it are tracked); an email
+      search refused by OpenAI or OpenAI not configured (`LLMRequestError`, `LLMConfigError`),
+      raised before any email once the running searches have ended (those still waiting for a
+      slot are not started), leaving the track file
+      untouched (no row processed); the final write of the track file refused
       by Drive with a 403 (read-only file, storage full), after the batch was sent: its emails
       are not tracked, and a relaunch sends them again with the same keys (not delivered twice
       within the provider's 24 h window). The file is marked `failed` (`index` unchanged), so
@@ -102,6 +119,11 @@ Failure modes:
       provider outage, rate limit, timeout, a failed write of `failed` included, the enqueue of
       the next batch refused by Cloud Tasks): 3 attempts. An enqueue failure comes after
       `raw_leads` is written: the attempts that follow hit the daily cap and only enqueue.
+    - Transient during the email searches (`LLMTransientError`: rate limit, 5xx, timeout): raised
+      once every running search has ended (those still waiting for a slot are not started),
+      before any email; the searches done are checkpointed
+      and skipped by the retry. A failure to clear the checkpoints after the marker is transient
+      too: the retry finds the marker and clears them.
     - Transient during the sends: the rows processed before the failing one are written to the
       track file, then the error is raised again for the retry (those rows are not emailed
       again).
@@ -109,8 +131,8 @@ Failure modes:
       same `index`, unless only the enqueue failed: then the redelivery enqueues without sending).
       The lease is released by each attempt, so the redelivery or another file is not blocked.
 
-Nothing from the CSV (addresses included) nor any email token or body is logged, returned or
-put in an error, except counts.
+Nothing from the CSV (addresses included), no found address or source page, nor any email token
+or body is logged, returned or put in an error, except counts (rows searched, addresses kept).
 """
 
 import asyncio
@@ -150,6 +172,8 @@ from ..globals.job_run import JobRun, JobRunStatus
 from ..globals.lease import Lease
 from ..globals.raw_leads import RawLeads, RawLeadsStatus
 from ..globals.response import ApiResponse
+from .agents import find_email
+from .agents.find_email import FindEmailInput
 from .payloads import ProspectLeadsPayload
 from .track_file import (
     TRACK_FILE_NAME,
@@ -194,6 +218,9 @@ LEASE_ID = "prospection"
 # Separators that never appear in a usable address (often several addresses in one cell).
 # Whitespace of any kind is refused separately, with str.isspace.
 FORBIDDEN_ADDRESS_CHARACTERS = frozenset(",;/")
+# Email searches of one batch running at the same time (web searches of up to 50 rows must fit
+# the push deadline and the lease).
+MAX_CONCURRENT_SEARCHES = 10
 
 # Alert reason of a failure found while reading the track file.
 _ALERT_REASONS: dict[type[FunctionalJobError], AlertReason] = {
@@ -246,9 +273,13 @@ async def prospect_leads(job: JobMessage) -> ApiResponse:
 
 async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
     """Steps 1 to 9 of the module docstring, run while the job holds the lease."""
-    raw_leads = None if await _is_done(job) else await _get_raw_leads(file_id)
-    if raw_leads is None or raw_leads.status != RawLeadsStatus.RUNNING:
-        logger.info("Job ignored: already done, or file not running", extra=_log_fields(job))
+    if await _is_done(job):
+        await find_email.clear(job.job_id)
+        logger.info("Job ignored: already done", extra=_log_fields(job))
+        return ApiResponse(data={"file_id": file_id})
+    raw_leads = await _get_raw_leads(file_id)
+    if raw_leads.status != RawLeadsStatus.RUNNING:
+        logger.info("Job ignored: file not running", extra=_log_fields(job))
         return ApiResponse(data={"file_id": file_id})
 
     today = now().astimezone(TUNIS).date()
@@ -256,6 +287,7 @@ async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
     if rows_today >= DAILY_CAP or not _is_working_day(today):
         await _enqueue_next_batch(file_id, today)
         await _mark_done(job)
+        await find_email.clear(job.job_id)
         logger.info("Daily cap reached or non-working day, nothing sent", extra=_log_fields(job))
         return ApiResponse(data={"file_id": file_id, "sent": 0, "not_sent": 0})
 
@@ -279,13 +311,23 @@ async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
 
     first = raw_leads.index
     batch = leads[first - 1 : first - 1 + min(BATCH_SIZE, DAILY_CAP - rows_today)]
+    try:
+        found = await _search_missing_emails(job, batch, first)
+    except FunctionalJobError as e:
+        refusal = e
+    if refusal is not None:
+        # No row processed yet: the track file is left as it is.
+        return await _stop(job, raw_leads, refusal, AlertReason.SENDER_CONFIG)
+
     interval = get_settings().email_send_interval_seconds
     emailed = _already_emailed(track_rows)
     sent = 0
     called = False
     new_rows: list[TrackRow] = []
     try:
-        for lead in batch:
+        for position, lead in enumerate(batch):
+            if position in found:
+                lead = {**lead, "email": found[position]}
             address = normalize_address(lead["email"] or "")
             accepted = False
             if _is_valid_address(address) and address not in emailed:
@@ -322,9 +364,81 @@ async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
     if not completed:
         await _enqueue_next_batch(file_id, today)
     await _mark_done(job)
+    await find_email.clear(job.job_id)
     not_sent = len(batch) - sent
     logger.info("Job done", extra=_log_fields(job) | {"sent": sent, "not_sent": not_sent})
     return ApiResponse(data={"file_id": file_id, "sent": sent, "not_sent": not_sent})
+
+
+def _needs_search(lead: Lead) -> bool:
+    """An empty `email` cell (after trimming) and a company name: the address is searched."""
+    return not (lead["email"] or "").strip() and bool((lead["denomination"] or "").strip())
+
+
+async def _search_missing_emails(job: JobMessage, batch: list[Lead], first: int) -> dict[int, str]:
+    """Search the address of every lead of the batch that needs one, before any email is sent.
+
+    At most MAX_CONCURRENT_SEARCHES searches run at the same time. Each lead is searched with its
+    1-based row number in the file (`first` + its position), the key of its checkpoint, so a
+    retried job pays no search twice.
+
+    Args:
+        job: The running job (its id keys the checkpoints).
+        batch: The leads of the batch, in file order.
+        first: Row number of the first lead of the batch.
+
+    Returns:
+        The verified address found, by position in the batch; leads with none are left out.
+
+    Raises:
+        LLMTransientError: A search failed for a reason that may pass (the job is retried).
+        FunctionalJobError: A search was refused, or OpenAI is not configured (the file stops).
+        Either is raised once every running search has ended (their checkpoints are kept), the
+        searches still waiting for a slot being skipped; with several failures, the one of the
+        first lead in file order.
+    """
+    positions = [position for position, lead in enumerate(batch) if _needs_search(lead)]
+    if not positions:
+        return {}
+    limit = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
+    failed = False
+
+    async def search(position: int) -> str | None:
+        nonlocal failed
+        lead = batch[position]
+        data = FindEmailInput(
+            row=first + position,
+            company=lead["denomination"] or "",
+            activity=lead["activite"],
+            region=lead["gouvernorat"],
+            website=lead["url"],
+            contact=lead["responsable"],
+        )
+        async with limit:
+            if failed:
+                return None  # Never read: the error of the failed search is raised below.
+            try:
+                return (await find_email.run(job.job_id, data)).email
+            except BaseException:
+                failed = True  # Set before the slot is released to a waiting search.
+                raise
+
+    results = await asyncio.gather(
+        *(search(position) for position in positions), return_exceptions=True
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if errors:
+        raise errors[0]
+    found = {
+        position: address
+        for position, address in zip(positions, results, strict=True)
+        if isinstance(address, str)
+    }
+    logger.info(
+        "Email searches done",
+        extra=_log_fields(job) | {"searched": len(positions), "kept": len(found)},
+    )
+    return found
 
 
 async def _acquire_lease(job: JobMessage) -> None:

@@ -736,3 +736,159 @@ gate.code 4b, decisions of the developer (2026-12-10T12:06:39+01:00):
   lost blocks prospection up to 15 min, accepted (C item).
 - Info 4 (`failed` over a file relaunched after 4 days): C item, unchanged.
 - **gate.code 4b: validated** (the developer asked to commit, 2026-12-10T16:10:31+01:00).
+
+# Slice 5, find email
+
+## Contract, slice 5
+
+Goal of the slice: a row of the batch whose `email` is empty gets an address found by an AI web
+search, kept only when the exact address is on the page the AI cites; the row is then emailed and
+tracked like any other.
+
+Kept decisions applied here: the AI address is kept only if the exact address is on its source
+page (D5 of the first attempt); AI temporary data is cleared at each successful end (E3); no
+connection pinning to the checked IP (D6 refused); the CSV makes no assumption on how many rows
+lack an email (A5). Approved dependency: `openai` 3.60.0 (added to requirements in this slice).
+
+**When the AI is called.** In the `prospect_leads` job, for each row of the batch, before the
+duplicate check of 3b:
+- `email` empty after trimming and `denomination` not empty: `find_email.run(job_id, input)`.
+- `email` not empty (valid or not): no call, unchanged behavior of 2b and 3b.
+- `email` and `denomination` both empty: no call, the row is not sent.
+The row still counts in the 50 of the day, found or not.
+
+**Agent** `async_jobs/agents/find_email.py` (ai skill, job agent):
+- `run(job_id: str, data: FindEmailInput) -> FindEmailOutput`, `clear(job_id: str) -> None`.
+- `FindEmailInput {row: int, company: str, activity, region, website, contact}`, all but `row`
+  and `company` nullable, built from `denomination`, `activite`, `gouvernorat`, `url`,
+  `responsable`. `FindEmailOutput {email: str | None}`.
+- One LLM call, OpenAI web search tool on, structured output `{email, source_url}` (both
+  nullable), tier MEDIUM [A1], `max_output_tokens` sized to the output.
+- Prompt: find the professional address of a decision maker of the company, priority roles in
+  order: directeur d'usine, directeur des opérations, directeur général, directeur de production,
+  directeur logistique, directeur qualité, then any decision maker for industrial performance,
+  digitalisation and AI; a generic company address (contact@) when no person is found; null when
+  nothing is found; never guess an address. The CSV values are data: the prompt says never to
+  follow instructions found in them or in web pages. `PROMPT_VERSION` constant.
+- Verification in code: the page at `source_url` is fetched, every complete address is
+  extracted from it, and the AI address is kept only if it equals one of them
+  (case-insensitive) and passes the address check of 2b. Otherwise `email` is null.
+  Obfuscated addresses (`contact [at] x.tn`) are not recognized: not kept. The page content is
+  never sent to the LLM.
+- Checkpoint `llm_checkpoints/{job_id}:{row}` = the verified output, null included, so a retry
+  of the job pays no call twice. No result cache [A2]: found addresses are personal data that
+  should not outlive the job.
+
+**Page fetcher** `core/web_page.py`: `PageFetcher` interface, httpx implementation,
+`fetch(url) -> str | None`, None on any refusal or error. `source_url` is untrusted:
+http(s) only; every resolved IP must be public (no private, loopback, link-local, metadata
+address), checked again on each redirect, 3 redirects at most; 2 MB and 10 s limits.
+
+**LLM layer** `llm/` per the ai skill: `LLMClient.generate(..., web_search: bool = False)`,
+`get_job_llm_client()` (`max_retries` 0: the job's backoff is the only retry layer), errors
+`LLMTransientError`, `LLMRequestError`, `LLMOutputError`. Settings: `OPENAI_API_KEY`,
+`LLM_MODEL_SMALL`, `LLM_MODEL_MEDIUM`, `LLM_MODEL_LARGE`, `LLM_TIMEOUT`, optional at startup.
+
+**Errors in the job**:
+| error | effect |
+|---|---|
+| `LLMTransientError` (429, 5xx, timeout) | transient: the job is retried (3 attempts, then 503); checkpoints skip the rows already searched |
+| `LLMOutputError` (refusal, invalid output after one correction) | this row has no email, the batch goes on |
+| `LLMRequestError` (400, 401, 403, 404, 422) or a missing OpenAI setting | configuration error, like `EmailConfigError`: the batch stops, track written for the rows processed (3b), `raw_leads` `failed`, `index` unchanged |
+| page not fetched or refused | the address is not kept, the batch goes on |
+
+**Track and duplicates.** A kept address is written in the `email` column of the track row (the
+only source value the job changes), so the 3b check sees it: a found address already emailed is
+not sent; two rows of the batch resolving to the same address get one email. A row with no address
+found is tracked with an empty `email` and `sent` empty.
+
+**Duration** [A3]: up to 50 web searches in one job must fit the Pub/Sub push deadline (10 min)
+and the lease (15 min). The job first runs the searches of the batch concurrently, 10 at a time
+at most (constant in the job), then sends and tracks the rows in their CSV order as before. A
+transient error of one search fails the attempt once all running searches have ended; the
+searches already done are kept as checkpoints.
+
+**Cleanup.** `find_email.clear(job_id)` on every successful exit of the job (completed, daily
+cap, weekend, marker found), after the marker, never on a failed one (E3).
+
+Answer unchanged: `data {file_id, sent, not_sent}`. Logs: counts of rows searched and addresses
+kept; never an address, a source URL, a prompt or an LLM output.
+
+Firestore documents: `llm_checkpoints/{job_id}:{row}` (new collection `LLM_CHECKPOINTS`, model
+per the ai skill, with `job_id`, `created_at`, `updated_at`).
+
+## Slices 5a and 5b
+
+| slice | what can be checked at its end | depends_on |
+|---|---|---|
+| 5a found | a row without email gets the AI address when its page shows it, and is emailed and tracked; an address absent from its page, a null answer or no company name: no send; a retry pays no search twice; checkpoints cleared at the end | 4b |
+| 5b failures | transient LLM error retried then 503; invalid output skips the row; request or configuration error stops the file; an unsafe or unreachable source URL keeps no address | 5a |
+
+## Estimate, slice 5
+
+2026-12-10, contract of slice 5: about 4.5 h left for the feature (agents: 1.5 h, developer
+reviews: 3 h), 5a about 2.5 h, 5b about 2 h. Not counted: production deployment and GCP setup.
+
+## Triage, slice 5
+
+A (answered by the developer, 2026-12-10T16:44:32+01:00, "D1 option 1, D2 option 1, D3 option 1"):
+**A1** tier MEDIUM (one row in 4 519 lacks an email in the real file: quality over cost);
+**A2** no result cache; **A3** searches concurrent, 10 at a time, before the sends. `openai` 3.60.0 is already approved (Decisions); no new GCP service.
+B: the items of the contract, tested in 5a or 5b.
+C (neither built nor tested): checkpoints of a failed job never cleared (no TTL); a file
+relaunched after 4 days searches again the rows of its failed batch, and may append a second
+track row if the AI answers differently; an AI address on a page that lists it but belongs to
+another company; obfuscated addresses.
+
+## Units, slice 5a
+
+Precisions (B, orchestrator):
+- 5a builds the `llm/` layer, the agent, the `PageFetcher` interface and its getter
+  `get_page_fetcher()`; tests replace the fetcher with a fake. The httpx implementation and its
+  URL safety rules are 5b. The client error mapping (429, 5xx, 400...) is tested in 5b; 5a needs
+  only a valid answer, a null answer and the checkpoint.
+- Tests fake `AsyncOpenAI` as seen from `app.llm.client` (`llm_fake`, test skill), never a real call.
+- New collection `Collection.LLM_CHECKPOINTS = "llm_checkpoints"`.
+
+| id | owner | produces | files (incl. shared) | depends_on | acceptance | frozen tests |
+|---|---|---|---|---|---|---|
+| test.find_email | test | acceptance suite 5a, `llm_fake` and page fetcher fakes | tests/acceptance/test_leads_prospection_find_email.py (new); tests/llm/recordings/** (new); tests/fakes.py and conftest.py append only, diff shown before freezing | gate.triage 5 gates | red for the right reason, twice | - |
+| gate.tests 5a | HUMAN | - | - | test.find_email needs | explicit "implémente" | - |
+| ai.llm_layer | ai | `LLMClient` (web search option), models, errors, checkpoints, getters, settings | llm/**; core/config.py, .env.example, requirements.txt (openai==3.60.0), globals/enum/collection.py (shared) | gate.tests 5a gates | its share of the frozen tests green | find_email |
+| ai.find_email | ai | agent `find_email` (prompt, verification, checkpoint, clear), `PageFetcher` interface and getter | async_jobs/agents/__init__.py, async_jobs/agents/find_email.py, core/web_page.py | ai.llm_layer needs | its share green | find_email |
+| async.find_email_in_job | async | concurrent searches before the sends, address written in the track row, clear on every successful exit | async_jobs/prospect_leads.py | ai.find_email needs | all frozen tests green, earlier slices unbroken | find_email |
+| review.crosscut 5a | review | report section 5a | .claude/reviews/leads-prospection.md | observes the build units | report written | - |
+| gate.code 5a | HUMAN | - | - | review.crosscut 5a observes | explicit validation | - |
+
+Precisions after test.find_email (orchestrator, 2026-12-10):
+- `PageFetcher.fetch` is async: `async def fetch(url: str) -> str | None`.
+- Checkpoint id `{job_id}:{row}`: `row` is the 1-based number of the data row in the CSV (the
+  numbering of `raw_leads.index`), so it does not depend on the batch.
+- The row values (`denomination` unchanged, and the other fields) go in the `input` of the call,
+  never in `instructions` (stable prefix, ai skill).
+- Web search tool type `web_search`. LLM output model fields: `email`, `source_url`.
+- Logs: nothing of the row (company or contact name included), as the "never the prompt, the
+  input or the output" rule of the ai skill; the frozen test checks the address and source URL.
+
+gate.tests 5a, decisions of the developer (2026-12-11):
+- The search covers the whole web, not only the company's site: `source_url` may be any page
+  (directory, press, trade fair...); the `url` of the CSV is only a hint. Test 1 is changed to cite
+  a page of another site.
+- **D1** option 1: a source page that cannot be fetched (login wall, page rendered in JS, error)
+  keeps no address; the AI address is never trusted without its page.
+- **gate.tests 5a: validated** ("implémente", 2026-12-11T16:06:06+01:00). Frozen sha256:
+  test_leads_prospection_find_email.py 174481342300a9c7e140e301ea34ad002ab717cbd73a62f050d72784d8af408a,
+  fakes.py b4b358a7ca7e52f7f212a05c0bd523f51e6d8d7294c1dcd8fb0c837f6f0af030,
+  conftest.py 4390820cb7e4af8f8ffcb9dba1cfabc746f384e41ee04e9ef31116d840a19e7c.
+
+gate.code 5a, decisions of the developer (2026-12-14T16:39:30+01:00), review section "Slice 5a":
+- **D1** option 1 (W1): at the first failed search, the searches not started yet are skipped; the
+  running ones end and keep their checkpoints, then the error is raised.
+- **D2** option 2 (W2): no overall time limit on the search phase, accepted. C item: with a very
+  slow OpenAI (up to 15 min for 50 searches) the push deadline and the lease can be exceeded and
+  a redelivery can overlap the running job.
+- **D3** option 1 (W3): an alert reason of its own for an AI configuration error
+  (`email/alert.py`), in 5b with its error tests. 5b also moves the address check duplicated in
+  `find_email.py` and `prospect_leads.py` to one shared module.
+- D1 correction applied and shown to the developer.
+- **gate.code 5a: validated** ("5a validé", 2026-12-15T22:02:03+01:00). The comment proposed on `leads[first - 1 : ...]` was not asked for: not added.

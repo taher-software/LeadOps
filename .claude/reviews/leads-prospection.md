@@ -1152,3 +1152,234 @@ Suggestion:  In _in_transaction (or acquire_lease / release_lease), catch the SD
 - `README.md` (orchestrator.readme) is not written yet; it is pending on this review.
 
 Nothing was blocked, no code was modified.
+
+# Slice 5a, find email: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `9933772` (diff against
+HEAD + untracked files), limited to slice 5a. Units observed: `ai.llm_layer` (`llm/**`,
+`core/config.py`, `.env.example`, `requirements.txt`, `globals/enum/collection.py`),
+`ai.find_email` (`async_jobs/agents/__init__.py`, `async_jobs/agents/find_email.py`,
+`core/web_page.py`), `async.find_email_in_job` (`async_jobs/prospect_leads.py`); technical tests
+`tests/llm/`, `tests/async_jobs/agents/`, `tests/async_jobs/test_prospect_leads_search.py`.
+Read only: frozen `tests/acceptance/test_leads_prospection_find_email.py` and the appended
+`fakes.py` / `conftest.py`. Inputs: BOM "Slice 5, find email" (contract, triage, units 5a,
+precisions after test.find_email, gate.tests 5a decisions). Frozen sha256 checked, all three
+match the BOM (`17448134…408a`, `b4b358a7…f030`, `4390820c…9e7c`). Full suite run here:
+**273 passed**; the 5a tests (acceptance + technical) run a second time: 54 passed.
+`openai` 3.60.0 installed, matches the approved pin; `responses.parse` accepts `text_format` and
+`store`; an invalid structured answer raises `pydantic.ValidationError` (`validate_json`), as
+the client expects.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/async_jobs/prospect_leads.py:376-431` | `_search_missing_emails`: semaphore, `gather(return_exceptions=True)`, which error wins. Decides the attempt's duration and what a retry redoes (findings 1, 2, 4). |
+| 2 | `backend/src/app/async_jobs/prospect_leads.py:271-368` | `_prospect`: search placed before the sends, found address injected into the lead (so into the track row and the 3b check), `clear` after each marker (finding 3). |
+| 3 | `backend/src/app/async_jobs/agents/find_email.py:144-221` | `_verify` and `run`: the only gate between an AI answer and an email sent. Regex extraction, exact match, checkpoint of None. |
+| 4 | `backend/src/app/llm/client.py:61-75, 233-308` | Error mapping (429 always transient, finding 5) and the corrective call (re-runs a full web search). |
+| 5 | `backend/src/app/core/web_page.py` | Placeholder: every URL refused, so in 5a no AI address is ever kept outside tests (finding 7). |
+
+Behaviors no frozen test covers: checkpoints cleared on the daily-cap / weekend path and on the
+marker-found path (only the completed path is tested); `LLMRequestError` / `LLMConfigError`
+stopping the file and its alert (5b); transient LLM errors and the 503 (5b); a batch of more than
+10 searches where one fails (the technical test uses 5 rows, all started at once); the real
+OpenAI call shape (`web_search` tool, `store=False`, `text_format`) against the API; reasoning
+tokens versus `MAX_OUTPUT_TOKENS`; the attempt's duration with real search latencies.
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 0 | 3 | 5 | **86** / 100 |
+
+## Findings
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:404-420
+Severity:    warning
+Description: After the first failed search, the searches still queued behind the semaphore are
+             started anyway: gather waits for all 50, not for the ones running. The contract says
+             the attempt fails "once all running searches have ended". With a 429 rate limit on
+             row 3, up to 40 more calls are fired into the same limit (more 429s, longer attempt)
+             before the retry; with a 400 on one row, the other rows are paid and then thrown away
+             by the stop (the relaunch is a new job_id, so their checkpoints are never reused).
+             The technical test cannot see it: its 5 rows all start at once.
+Suggestion:  Keep a `stop = asyncio.Event()`; in `search()`, after `async with limit:` return a
+             "skipped" sentinel when `stop.is_set()`, and set it in an except around
+             `find_email.run` before re-raising. Skipped rows have no checkpoint, so the retry
+             searches them. Add a technical test with 12 rows, the 1st failing: rows 11-12 never
+             call `run`.
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:412-415, backend/src/app/core/config.py:87,
+             backend/src/app/async_jobs/agents/find_email.py:95
+Severity:    warning
+Description: The search phase has no overall time bound. One search can last 2 x LLM_TIMEOUT
+             (call + corrective call, both full web searches) = 180 s; 5 rounds = 900 s, i.e.
+             the whole lease (PROSPECTION_LEASE_SECONDS 900) and 1.5 x the 10 min push
+             deadline, before Drive and the 50 sends. When OpenAI is slow (every call hitting
+             the 90 s timeout), an attempt spends 450 s and then raises, and backoff runs the next
+             attempt inside the same HTTP request. The lease keeps a redelivery out while it is
+             held, but once it expires a redelivery of the same job_id can run in parallel
+             (marker not yet written; Resend idempotency keys limit the harm to 24 h). Also, a row
+             whose search always takes more than 90 s fails every attempt: the file stops silently
+             after 3 attempts, on each redelivery. The A3 decision ("must fit the push deadline
+             and the lease") is met for typical latencies, not bounded.
+Suggestion:  Bound the phase: `async with asyncio.timeout(SEARCH_BUDGET_SECONDS)` around the
+             gather (for example 300 s, constant next to MAX_CONCURRENT_SEARCHES), turning
+             TimeoutError into LLMTransientError; finished searches are already checkpointed, so
+             the retry continues where it stopped. Combined with finding 1, a bad attempt costs at
+             most the budget. Optionally skip the corrective call when the answer was cut by
+             max_output_tokens (it repeats the search).
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:318 (build point 1),
+             backend/src/app/email/alert.py:54-58
+Severity:    warning
+Description: An OpenAI key that is missing, revoked or refused (401/403), or a missing
+             LLM_MODEL_MEDIUM, stops the file with AlertReason.SENDER_CONFIG. The admin then
+             reads "l'envoi des emails est mal configuré... Vérifiez la clé API Resend, l'adresse
+             d'expéditeur", i.e. the alert sends them to the wrong provider, while the real cause
+             (OpenAI) is only in the job's FAILED answer. The docstring of _prospect says the
+             stop is about OpenAI; the alert contradicts it. email/alert.py is in no 5a unit, so
+             the build agent could not fix it.
+Suggestion:  Add `AlertReason.AI_CONFIG` with its French text ("la recherche d'email par IA est
+             mal configurée : vérifiez OPENAI_API_KEY et LLM_MODEL_MEDIUM, puis relancez le
+             fichier") and use it at line 318. Put email/alert.py (shared) in a 5b unit's files.
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:419-420 (build point 2)
+Severity:    info
+Description: With several failures, the first in CSV order wins. A transient error ahead of a
+             LLMRequestError gives a retry; the retry skips the checkpointed rows, the
+             deterministic request error comes back first and stops the file. It converges in one
+             extra attempt. The other order (request error first) stops the file at once, which is
+             what the contract wants for a configuration error. No harm found.
+Suggestion:  Optional: raise a FunctionalJobError when any is present (stop at once, no retry of
+             a doomed batch), else the first transient. Decide it in 5b with the error tests.
+```
+
+```text
+Location:    backend/src/app/llm/client.py:52, 72 (build point 3)
+Severity:    info
+Description: 429 `insufficient_quota` is transient. It never passes within the 3 in-process
+             attempts; each redelivery fails fast at no cost, and the file resumes by itself once
+             the account is funded. But exhaustion only logs `Job attempts exhausted`, no admin
+             alert: the prospection stops silently until someone reads the logs. Same behavior as
+             a long Resend outage, so consistent with the codebase.
+Suggestion:  5b decision (A item): either map `code == "insufficient_quota"` to LLMRequestError
+             (file failed, admin alerted with finding 3's reason, manual relaunch), or keep it
+             transient and alert on give-up when the last error is LLMTransientError.
+```
+
+```text
+Location:    backend/src/app/async_jobs/agents/find_email.py:95 (build point 4)
+Severity:    info
+Description: MAX_OUTPUT_TOKENS = 2000 includes reasoning and search tokens. With a MEDIUM
+             reasoning model and web search, reasoning can exceed that: the answer comes back
+             incomplete, the corrective call repeats the whole search with the same budget, then
+             LLMOutputError, and the row is checkpointed "no address" for good. The cap is bounded
+             as the skill asks; whether it is enough is not measured.
+Suggestion:  Check the first real runs for `kinds=incomplete:max_output_tokens` or `json_invalid`
+             in the "LLM call invalid_output" logs; raise the cap or set a low reasoning effort if
+             they appear.
+```
+
+```text
+Location:    backend/src/app/async_jobs/agents/find_email.py:101-152
+Severity:    info
+Description: `_is_valid_address` and `_FORBIDDEN_CHARACTERS` copy the 2b check of
+             prospect_leads.py:556. The BOM asks for "the address check of 2b"; two copies can
+             drift (the job re-checks the address before sending, so a drift would only waste a
+             checkpoint, not send a bad address).
+Suggestion:  Move the check to `app/email/address.py` next to `normalize_address` and import it
+             from both, at the next slice that touches these files.
+```
+
+```text
+Location:    backend/src/app/core/web_page.py:235-247, backend/src/app/llm/__init__.py:59-63
+Severity:    info
+Description: Shipping 5a alone to production: every search is paid and every address is
+             discarded (the placeholder refuses all URLs); and with OPENAI_API_KEY unset, any batch
+             holding a row with an empty email and a company name now stops the whole file as
+             failed (before 5a such a row was simply not sent). Both are as designed, but they make
+             5a unsafe to deploy without 5b and the OpenAI settings.
+Suggestion:  Push 5a and 5b together, with OPENAI_API_KEY and LLM_MODEL_MEDIUM set; say it in the
+             README deployment notes.
+```
+
+## Build points raised, assessed
+
+1. **SENDER_CONFIG for a search stop**: confirmed, warning (finding 3).
+2. **First error in CSV order**: real but converges in one extra attempt, info (finding 4).
+3. **429 insufficient_quota transient**: self-healing, but silent; info, a 5b decision
+   (finding 5).
+4. **LLM_TIMEOUT 90 s, MAX_OUTPUT_TOKENS 2000**: the timeout matters for the attempt's length
+   (finding 2, warning); the token cap is unmeasured (finding 6, info).
+5. **store=False**: no finding. One self-contained call, no `previous_response_id`, the
+   corrective call re-sends the input; nothing needs OpenAI to keep the response. Good for
+   personal data.
+6. **`from __future__ import annotations` in llm/client.py**: no finding. Type hints are still
+   written and the reason is commented; runtime uses (`isinstance(..., output_model)`,
+   `LLMResult[output_model]`) do not depend on evaluated annotations.
+
+## Points checked, no finding
+
+- **Idempotency.** Redelivery with the marker: no search, `clear` again (a failed clear after
+  the marker is retried and cleared by the next attempt). Retry inside the job: checkpoint
+  `{job_id}:{row}` read before any call, `row` = 1-based file row (`first + position`), so it
+  does not depend on the batch; a None result is checkpointed and returned as a model (not
+  confused with "absent"). The second checkpoint write of a duplicate is ignored
+  (`AlreadyExists`); two runs of one job_id can only overlap after the lease expires (finding 2).
+- **Checkpoints and clear.** `clear` after `_mark_done` on the completed, daily-cap/weekend and
+  marker-found exits; never on `_stop` or on an exception (E3). The file-not-running exit has no
+  clear: no checkpoint of that job_id can exist there in practice. Clear deletes by `job_id`
+  field only (other jobs untouched, frozen test). No TTL: a C item.
+- **Duplicates and track identity.** The found address replaces the lead's `email` before
+  normalization, the 3b `emailed` check and `track_row`, so: an address already sent is skipped,
+  two rows resolving to one address get one email, the track row holds the address. Within one
+  job the checkpoint makes the address stable across attempts, so `merge` identity (every
+  expected field, email included) matches the row written by `_write_track_on_stop`. A relaunch
+  answering differently appends a second row: C item.
+- **Daily cap.** Searches cover only the capped batch; every row counts in `rows_today`, found or
+  not; daily-cap and weekend paths search nothing.
+- **One retry layer.** Job client `max_retries=0`, endpoint client 2, no retry loop; transient
+  errors go to the handler's backoff; LLMRequestError / LLMOutputError are FunctionalJobErrors.
+  LLMOutputError is caught in the agent (row without address, batch goes on), as contracted.
+- **Prompt injection.** CSV values go in `input` as JSON, never in `instructions` (stable
+  prefix, `PROMPT_VERSION`); the prompt says not to follow instructions from the data or pages;
+  the output is schema-bound (`email`, `source_url`) and only trusted when the exact address
+  (regex extraction, full-token match, case-insensitive) is on the cited page; page content is
+  never sent to the LLM. A hostile page listing its own address can still get one invitation
+  sent: the triaged C item. URL safety (SSRF) is 5b; the placeholder fetches nothing.
+- **Personal data in logs and errors.** Agent logs job id, row number, outcome, prompt version;
+  client logs tier, model, tokens, latency, outcome, and an error message built from status,
+  type and OpenAI code only (never OpenAI's text); validation details exclude input; the job logs
+  counts. The admin alert detail is `str(error)`, the same safe message.
+- **AI conventions.** `openai` imported only in `llm/client.py`; no model ID or key in code;
+  tier MEDIUM as decided (A1), justified in the docstring; structured output with bounded
+  `max_output_tokens`; one call, one corrective call then LLMOutputError; no result cache (A2);
+  the handler imports the agent module, never `app.llm`.
+- **Seams.** `Collection.LLM_CHECKPOINTS`; `Checkpoint` model validated on write and read, UTC
+  `created_at` / `updated_at`; deterministic document ids; settings in `core/config.py` and
+  `.env.example`, optional at startup; `openai==3.60.0` is the approved dependency; no new GCP
+  service or JobType; docstrings of the handler match the behavior; no factory vocabulary in
+  product code.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- The red runs of the 5a frozen tests and the build agents' cost-per-run figure are not
+  available to this review; the full suite was run here (273 passed) and the 5a tests a second
+  time (54 passed).
+- No call to the real OpenAI API: the request shape (`web_search` tool with `store=False` and
+  `text_format`), reasoning-token usage and search latencies are judged from the SDK source and
+  the fake.
+- The Pub/Sub subscription, Cloud Tasks queue and Cloud Run request timeout are unknown (no
+  deploy config in the repo), so finding 2 is about what the code allows, not a measured overrun.
+
+Nothing was blocked, no code was modified.

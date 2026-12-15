@@ -74,6 +74,18 @@ class Settings(BaseSettings):
     # delivery (3 attempts, Drive and email retries included).
     prospection_lease_seconds: float = Field(default=900, gt=0)
 
+    # OpenAI (optional at startup: app.llm raises a clear error naming what is missing when an
+    # LLM client is built). API key from https://platform.openai.com/api-keys.
+    openai_api_key: SecretStr | None = None
+    # Model ID of each tier (SMALL: extraction and classification, MEDIUM: drafting and web
+    # research, LARGE: multi-constraint reasoning). Check them on OpenAI's models and pricing pages.
+    llm_model_small: str | None = None
+    llm_model_medium: str | None = None
+    llm_model_large: str | None = None
+    # Seconds to wait for each request to OpenAI. A web search takes up to about a minute; keep
+    # 5 rounds of searches (50 rows, 10 at a time) well inside the 10 min Pub/Sub push deadline.
+    llm_timeout: float = Field(default=90.0, gt=0)
+
     # Minimum level of the JSON logs written to stdout (DEBUG, INFO, WARNING, ERROR, CRITICAL).
     log_level: str = "INFO"
 
