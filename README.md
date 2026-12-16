@@ -23,7 +23,7 @@ cd backend
 .venv/bin/pytest -q
 ```
 
-Tests never reach GCP, Drive or Resend: they are faked below their SDKs (`tests/fakes.py`,
+Tests never reach GCP, Drive, Resend, OpenAI or the web: they are faked below their SDKs (`tests/fakes.py`,
 `tests/conftest.py`). The clock is fixed to a working day (Wednesday 10:00 Africa/Tunis), so the
 suite gives the same result on any day. Lint and typecheck are not configured.
 
@@ -42,7 +42,12 @@ Africa/Tunis), until the end of the file:
 - a failure that needs a person (file refused, sender misconfigured, track file unreadable,
   duplicated or read-only) marks the file `failed` and emails `ADMIN_EMAIL`; fix it and launch
   the file again: it resumes where it stopped;
-- a file still `running` with no progress for 4 days can be launched again too.
+- a file still `running` with no progress for 4 days can be launched again too;
+- a row with an empty email (and a company name) gets an AI web search (OpenAI) before the batch
+  is sent: an address is kept only if it is written on the page it was found on, and it is
+  written in the row's `email` column of the track file. A failed search never stops the job:
+  the row stays without address. If OpenAI refuses the searches (key, quota, model setting), the
+  remaining searches are skipped and one alert naming OpenAI is emailed to `ADMIN_EMAIL`.
 
 The state of a file is in Firestore, `raw_leads/{file_id}`: `status`, `index` (next row),
 `batch_date` and `rows_today` (daily cap).
@@ -63,7 +68,7 @@ Infrastructure (created outside the code):
       (`roles/iam.serviceAccountUser`); that account can invoke the service
       (`roles/run.invoker`). A missing grant or queue is retried like an outage, with no alert.
 - [ ] **Firestore**: the database of `GOOGLE_CLOUD_PROJECT` (collections `raw_leads`,
-      `job_runs`, `leases` are created on first write).
+      `job_runs`, `leases`, `llm_checkpoints` are created on first write).
 - [ ] **Image**: dependencies from `requirements.txt` (`tzdata` included: the time zone
       Africa/Tunis must be available).
 
@@ -77,6 +82,9 @@ Settings (`backend/.env.example`):
 - [ ] `RESEND_API_KEY`, `RESEND_FROM` (a verified domain), `NEWSLETTER_BASE_URL`,
       `NEWSLETTER_SECRET_KEY`.
 - [ ] `ADMIN_EMAIL` (alerts; unset, failures are only logged).
+- [ ] `OPENAI_API_KEY` and `LLM_MODEL_MEDIUM` (email search; the account needs credit and access
+      to the web search tool). Missing, rows without email are sent nothing and one alert is
+      emailed. Optional: `LLM_TIMEOUT`.
 - [ ] Optional: `EMAIL_SEND_INTERVAL_SECONDS` (0.6), `PROSPECTION_LEASE_SECONDS` (900).
 
 First run:
@@ -85,5 +93,7 @@ First run:
 - [ ] Check: the emails arrive, `track_prospection.csv` appears in `DRIVE_FOLDER_ID` with
       `sent` = `yes`, `raw_leads/{file_id}` has moved, and a task for the next working day
       09:00 is in the queue.
+- [ ] Include one row with an empty email and a real company name: the track row shows the
+      address found, or stays empty.
 - [ ] Launch it again: 409 (running). Nothing is emailed twice.
 - [ ] Only then launch a real leads file.
