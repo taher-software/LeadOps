@@ -1,8 +1,8 @@
-"""Technical tests of the address check of the prospect_leads handler."""
+"""Technical tests of the shared address check (`app.email.is_valid_address`)."""
 
 import pytest
 
-from app.async_jobs.prospect_leads import _is_valid_address
+from app.email import is_valid_address
 
 
 @pytest.mark.parametrize(
@@ -10,7 +10,7 @@ from app.async_jobs.prospect_leads import _is_valid_address
     ["contact@societe.tn", "a.b-c+d@mail.example.com.tn", "x@y.z"],
 )
 def test_valid_addresses(address: str) -> None:
-    assert _is_valid_address(address)
+    assert is_valid_address(address)
 
 
 @pytest.mark.parametrize(
@@ -33,4 +33,4 @@ def test_valid_addresses(address: str) -> None:
     ],
 )
 def test_invalid_addresses(address: str) -> None:
-    assert not _is_valid_address(address)
+    assert not is_valid_address(address)

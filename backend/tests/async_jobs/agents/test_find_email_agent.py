@@ -9,7 +9,7 @@ import pytest
 
 from app.async_jobs.agents import find_email
 from app.async_jobs.agents.find_email import FindEmailInput, FindEmailOutput, addresses_in
-from app.core.web_page import RefusingPageFetcher
+from app.core.web_page import HttpxPageFetcher, get_page_fetcher
 from tests.fakes import FakeFirestore, FakeOpenAI, FakePages
 
 COMPANY = "Usine Alpha"
@@ -140,5 +140,14 @@ def test_addresses_are_extracted_complete_and_normalized() -> None:
     assert addresses_in(text) == {"contact@x.tn", "info@y.example", "ventes@z.co.tn"}
 
 
-async def test_the_placeholder_fetcher_refuses_every_url() -> None:
-    assert await RefusingPageFetcher().fetch("https://example.com") is None
+def test_the_app_fetches_pages_over_http_with_the_guarded_fetcher() -> None:
+    assert isinstance(get_page_fetcher(), HttpxPageFetcher)
+
+
+def test_the_search_errors_are_exposed_without_app_llm() -> None:
+    from app.async_jobs.agents import find_email
+    from app.llm import LLMConfigError, LLMRequestError, LLMTransientError
+
+    assert find_email.SearchFailed is LLMTransientError
+    assert find_email.SearchRefused is LLMRequestError
+    assert issubclass(LLMConfigError, find_email.SearchRefused)

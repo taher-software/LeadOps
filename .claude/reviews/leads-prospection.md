@@ -1383,3 +1383,223 @@ Suggestion:  Push 5a and 5b together, with OPENAI_API_KEY and LLM_MODEL_MEDIUM s
   deploy config in the repo), so finding 2 is about what the code allows, not a measured overrun.
 
 Nothing was blocked, no code was modified.
+
+# Slice 5b, find email failures: cross-cutting review
+
+Scope: branch `feature/leads-prospection`, uncommitted work on top of `92da441`
+(`git diff 92da441` + untracked files), limited to slice 5b. Units observed:
+`async.failures_in_job` (`email/alert.py`, `email/address.py`, `email/__init__.py`,
+`async_jobs/prospect_leads.py`), `ai.llm_retry` (`llm/__init__.py`, `llm/client.py`),
+`ai.page_fetcher` (`core/web_page.py`, `async_jobs/agents/find_email.py`); technical tests
+`tests/core/test_web_page.py`, `tests/email/test_alert_ai_config.py`, `tests/llm/test_llm_client.py`,
+`tests/async_jobs/test_prospect_leads_search.py`, `tests/async_jobs/agents/test_find_email_agent.py`.
+Read only: frozen `tests/acceptance/test_leads_prospection_find_email_failures.py` and the appended
+`fakes.py` / `conftest.py`. Inputs: BOM "Slice 5, find email" to the end (the 2026-12-16 rule "the
+AI search never stops the job, the batch or the file", its error table, D1-D3, units 5b,
+precisions, gate.tests 5b). Frozen sha256 checked, all three match the BOM (`52cf8fb9…e539`,
+`c838b631…0271`, `59d426ea…7837`). Full suite run here: **338 passed**.
+
+## Read first
+
+| # | File | Why |
+|---|---|---|
+| 1 | `backend/src/app/core/logging.py:54-80` with `backend/src/app/core/web_page.py:160-186` | httpx prints every fetched URL at INFO through the app's root handler (finding 1). |
+| 2 | `backend/src/app/core/web_page.py:108-124` | `_check` resolves `url.host` (Unicode) while httpx connects to `url.raw_host` (IDNA 2008): the two can be different names (finding 2). |
+| 3 | `backend/src/app/async_jobs/prospect_leads.py:374-453` | `_search_missing_emails`: what is "a failed search", the refusal flag set before the slot is released, the alert. Decides which leads lose their address for good (findings 3, 4, 7). |
+| 4 | `backend/src/app/llm/__init__.py:58`, `backend/src/app/llm/client.py:58-82` | The only retry layer is now the SDK (2 retries); `insufficient_quota` mapped before the status (findings 4, 5). |
+| 5 | `backend/src/app/email/alert.py:96-140` | Warning wording and the per-reason key; old key unchanged for the stop reasons. |
+
+Behaviors no frozen test covers: fetcher logs at the `httpx` logger (the technical log test
+listens to `app.core.web_page` only); IDN hosts; a Firestore error during a search (checkpoint
+read or write); the duration of a batch when OpenAI is slow with SDK retries on; timeout and
+connection errors of OpenAI (C, same path as 429 / 5xx); a second AI alert on a retry for another
+reason (C, deduplicated by the provider key); a compressed body near the 2 MiB limit; the 10 s wall
+clock limit (C).
+
+## Severity counts
+
+| blocking | warning | info | score |
+|---|---|---|---|
+| 1 | 4 | 3 | **70** / 100 |
+
+## Findings
+
+```text
+Location:    backend/src/app/core/logging.py:77-80 (cause), backend/src/app/core/web_page.py:173
+             (every client.stream call)
+Severity:    blocking
+Description: httpx 0.29 logs each request at INFO on the `httpx` logger:
+             'HTTP Request: GET <full URL> "HTTP/1.1 200 OK"'. configure_logging sets the root at
+             INFO and does not quiet `httpx`, so in production every source URL cited by the AI,
+             and every redirect hop, is written to Cloud Logging. Reproduced here with the app's
+             configure_logging("INFO") and an httpx MockTransport:
+             {"severity": "INFO", "message": "HTTP Request: GET https://site.example/people/
+             jane-doe?mail=jane@x.tn ...", "logger": "httpx"}. The contract says "Logs: never an
+             address, a source URL"; a source URL often names the person (profile, team page) or
+             carries the address in its query. Before 5b the fetcher fetched nothing, so this is
+             new. The technical test test_logs_never_hold_the_url sets caplog on
+             `app.core.web_page` only, so it cannot see it; the 5a acceptance log test uses fake
+             pages, not httpx.
+Suggestion:  In configure_logging, after the root setup:
+             for name in ("httpx", "httpcore"): logging.getLogger(name).setLevel(logging.WARNING)
+             (core/logging.py is not in a 5b unit: route it to ai.page_fetcher or an orchestrator
+             fix). Change the technical test to caplog.set_level("DEBUG") on the root logger with
+             configure_logging applied, so a URL in any logger fails it.
+```
+
+```text
+Location:    backend/src/app/core/web_page.py:112-120
+Severity:    warning
+Description: The guard resolves `url.host`, which httpx returns decoded (Unicode). getaddrinfo
+             encodes a Unicode name with Python's `idna` codec (IDNA 2003), while httpx connects to
+             `url.raw_host`, encoded with IDNA 2008. They differ for some names: checked here,
+             httpx.URL("http://faß.de/").host == "faß.de" -> getaddrinfo resolves "fass.de", but
+             raw_host == b"xn--fa-hia.de" is what httpx connects to. A cited URL whose two
+             encodings point to different names passes the check on a public IP and connects to a
+             private one, deterministically. Same attacker prerequisite as DNS rebinding (control
+             of a domain), which D6 accepted, hence warning; but this one is a plain bug of the
+             guard, not a race, and costs one line to close.
+Suggestion:  Check and resolve the name httpx will connect to:
+             host = url.raw_host.decode("ascii"); strip the brackets of an IPv6 literal if any
+             (raw_host has none in httpx 0.29, verify), and use `host` for the IP-literal test and
+             resolve(). Add a technical test: resolve faked so that "fass.de" is public and
+             "xn--fa-hia.de" is 10.0.0.1; "http://faß.de/" gives None and is never requested.
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:425-430 (build point 2)
+Severity:    warning
+Description: `except Exception` around find_email.run turns every error into "no address": a
+             Firestore blip on read_checkpoint, or on write_checkpoint after a paid search
+             (find_email.py:200), or a programming error, leaves the lead without address and,
+             with D3, never searched again once `index` moves on. The 2026-12-16 rule lists
+             OpenAI errors, a missing setting, an invalid output and a refused page; Firestore is
+             not among them, and the rest of the job already treats a Firestore error as transient
+             (backoff retry, checkpoints make the retry cheap). The async checklist also asks for
+             no broad `except Exception` inside the backoff-decorated handler. The warning log
+             keeps the error type, so it is visible, not silent.
+Suggestion:  Catch what the rule names: `except LLMTransientError` (re-exported by the agent
+             module, so the job still does not import the LLM client) next to the
+             FunctionalJobError branch, and let other errors propagate to backoff. If the
+             developer wants "any error" literally, record it in the BOM Decisions and keep the
+             code as is.
+```
+
+```text
+Location:    backend/src/app/llm/__init__.py:58, backend/src/app/async_jobs/prospect_leads.py:374-453
+Severity:    warning
+Description: D1 (SDK max_retries 2, timeouts retried too) multiplies the worst-case duration of
+             the search phase that gate.code 5a D2 accepted as a C item ("up to 15 min for 50
+             searches"). One search is a call plus a possible corrective call, each up to 3 tries
+             of LLM_TIMEOUT 90 s plus the SDK back-off: about 540 s; 50 searches at 10 at a time
+             is 5 rounds, about 45 min, versus a 15 min lease (PROSPECTION_LEASE_SECONDS 900) and
+             a 10 min push deadline. Past the lease a redelivery of the same job_id can run beside
+             the slow one. With the new rule a search never fails the job, so the slow attempt no
+             longer ends early on the first error as in 5a either.
+Suggestion:  Now that an unfinished search simply means "no address", bound the phase cheaply:
+             `async with asyncio.timeout(SEARCH_BUDGET_SECONDS)` around the gather (for example
+             300 s, constant next to MAX_CONCURRENT_SEARCHES), the searches cut off returning None
+             like a transient failure (not checkpointed). Or restate the C item with the new
+             figure in the BOM if the developer accepts it.
+```
+
+```text
+Location:    backend/src/app/llm/errors.py:3-4
+Severity:    warning
+Description: The module docstring still says of LLMTransientError "a job lets it propagate so its
+             handler retries". Since D1 the job catches it and goes on, and the SDK is the only
+             retry layer (llm/__init__.py and client.py were updated, errors.py was not). Doc
+             contradicts code for the next agent that reads it.
+Suggestion:  "...the same call may succeed later. The SDK retries it (max_retries); the caller
+             decides what a failure after those retries means (the prospection job leaves the lead
+             without address)."
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:165 (build point 3)
+Severity:    info
+Description: `from ..email import is_valid_address as _is_valid_address` keeps a private alias
+             only because tests/async_jobs/test_prospect_leads_address.py imports
+             `_is_valid_address` from the job. The shared check now lives in app.email; that
+             technical test (not frozen) tests a re-export.
+Suggestion:  Move the test to tests/email/ importing `is_valid_address` from app.email, then
+             import the public name in the job and drop the alias.
+```
+
+```text
+Location:    backend/src/app/core/web_page.py:167, 181-184
+Severity:    info
+Description: The 2 MiB limit is counted on decoded bytes (aiter_bytes), so a gzip or brotli body
+             is decompressed one network chunk at a time before the check: a small compressed
+             chunk can expand to tens of MB in memory before `too_large` is raised. The result is
+             still refused; only the peak memory is unbounded per chunk.
+Suggestion:  Send `"accept-encoding": "identity"` in the headers (pages are small text, the
+             bandwidth cost is nil), so the bytes counted are the bytes received.
+```
+
+```text
+Location:    backend/src/app/async_jobs/prospect_leads.py:422-424
+Severity:    info
+Description: Any FunctionalJobError of find_email.run counts as "OpenAI refuses the searches"
+             and sends the AI_CONFIG alert. Today only LLMRequestError / LLMConfigError reach it
+             (LLMOutputError is caught in the agent), so the behavior is right, but a future
+             functional error of the checkpoint layer would be reported as an OpenAI problem.
+Suggestion:  Catch `LLMRequestError` (re-exported by the agent module) instead of the base class.
+```
+
+## Build points raised, assessed
+
+| # | Point | Assessment |
+|---|---|---|
+| 1 | httpx INFO logger prints every URL | Confirmed and reproduced: finding 1, blocking (BOM log rule; personal data in URLs). The OpenAI URL it also logs is harmless. |
+| 2 | broad `except Exception` around `find_email.run` | Confirmed: finding 3, warning. Narrow it or record "any error" as a decision. |
+| 3 | private alias import for a technical test | Finding 6, info. |
+| 4 | no connection pinning, DNS rebinding not caught | Accepted by the developer (D6 refused) and stated in the module docstring. No finding. The IDN mismatch (finding 2) is a different gap that pinning would not be needed to close. |
+| 5 | alert idempotency key change for AI_CONFIG | Correct. Stop reasons keep `alert:{job_id}` (no change for in-flight jobs); AI_CONFIG gets `alert:{job_id}:ai_config`, so a later stop of the same job still alerts, and a backoff retry or redelivery of the same job sends the AI alert once within the provider window. A new job (next working day) alerts again while OpenAI stays refused: desirable. Covered by test_alert_ai_config. |
+
+## Points checked, no finding
+
+- Error table of 2026-12-16: transient after SDK retries -> lead without address, not
+  checkpointed, others go on; invalid output -> None checkpointed in the agent; request /
+  configuration error (incl. `insufficient_quota`, checked on `error.code` before the status) ->
+  waiting searches skipped, running ones end, one AI_CONFIG alert, batch goes on; page refused ->
+  no address. The refusal flag is set inside `async with limit`, before the slot is released; the
+  semaphore is FIFO and the coroutines are gathered in file order, so "searches start in CSV order"
+  holds. `CancelledError` is not swallowed (BaseException).
+- A batch with no lead to search returns before any LLM getter: no OpenAI setting needed.
+- Alert: `send_admin_alert` never raises; text names OpenAI (`OPENAI_API_KEY`, credit,
+  `LLM_MODEL_MEDIUM`), never Resend; `detail` is the error message ("OpenAI answered 401
+  (AuthenticationError, code ...)" or the missing setting), no key, no lead data; values
+  HTML-escaped.
+- One retry layer for LLM calls: the job no longer retries LLM errors, the SDK does (2, honoring
+  retry-after), as D1 decided; the ai skill's "job max_retries 0" row is waived by that decision.
+- SSRF guard: http(s) only, host required; IP literals and every resolved IP checked
+  (`is_global` plus private / loopback / link-local / multicast / reserved / unspecified, shared
+  100.64/10, IPv4-mapped, 6to4, Teredo, NAT64 and scoped IPv6 refused, verified on samples);
+  decimal or hex IPv4 forms go through getaddrinfo and are checked as resolved; redirects handled
+  by hand, each hop checked before it is requested, 3 at most, a `file:` Location refused by the
+  scheme check; body streamed and cut past 2 MiB; `asyncio.timeout(10)` over DNS, redirects and
+  body; `trust_env=False` (no proxy, no .netrc); the page is only searched for addresses, never
+  sent to the LLM; the fetcher's own logs carry outcome and reason only.
+- Shared address check: `app.email.address.is_valid_address`, same rule as 2b, used by the job
+  and the agent; duplicates removed.
+- Idempotency on redelivery: unchanged marker, lease and checkpoint logic; a lead whose search
+  failed transiently is searched again only on a retry of the same job (not checkpointed), as D1
+  states.
+- Conventions: no Google Cloud or `openai` import outside `gcp/` / `llm/`; the job imports the agent
+  only; no new dependency (`httpx` was already present), no new setting; docstrings of the job,
+  agent, alert and llm modules match the new behavior (except finding 5); no factory vocabulary in
+  product code.
+
+## Not obtained, not run
+
+- Lint and typecheck are not configured.
+- The red runs of the 5b frozen tests and the build agents' cost-per-run figure are not available
+  to this review; the full suite was run here once (338 passed).
+- No real network or OpenAI call: the SSRF guard was checked by reading the code, sampling
+  `is_public_ip`, and checking httpx 0.29's URL encoding; the httpx log line was reproduced with a
+  MockTransport.
+- The Pub/Sub, Cloud Tasks and Cloud Run timeouts are unknown (no deploy config in the repo), so
+  finding 4 is about what the code allows, not a measured overrun.
+
+Nothing was blocked, no code was modified.

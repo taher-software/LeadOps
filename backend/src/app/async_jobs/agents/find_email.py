@@ -20,19 +20,26 @@ Steps:
        only; the instructions are a fixed prefix (`PROMPT_VERSION`).
     3. Verification in code: the page at `source_url` is fetched (`get_page_fetcher`), every
        complete address written in it is extracted, and the AI address is kept only if it equals
-       one of them (case-insensitive) and passes the address check of the job (one `@`, no
-       whitespace nor `,;/`, a dotted domain). Otherwise `email` is None. The page content is
+       one of them (case-insensitive) and passes the address check shared with the job
+       (`app.email.is_valid_address`). Otherwise `email` is None. The page content is
        never sent to the LLM. Obfuscated addresses (`contact [at] x.tn`, HTML entities) are not
        recognized, so not kept.
     4. The verified output, None included, is stored as the row's checkpoint.
 
 No result cache: a found address is personal data that must not outlive the job.
 
+Errors raised by `run`, exposed here so the caller catches only the search's errors without
+importing `app.llm`:
+    - `SearchFailed` (`LLMTransientError`): the search may succeed later.
+    - `SearchRefused` (`LLMRequestError`, `LLMConfigError` included): the request is refused
+      or OpenAI is not configured; every other search would fail the same way.
+
 Failure modes:
-    - `LLMTransientError` (rate limit, 5xx, timeout): propagates, the job retries; the rows
-      already searched are skipped thanks to their checkpoints.
-    - `LLMRequestError` / `LLMConfigError` (request refused, OpenAI setting missing): propagate,
-      the job stops the file.
+    - `LLMTransientError` (rate limit, 5xx, timeout, after the SDK retries): propagates, not
+      checkpointed; the job leaves this row without address and goes on.
+    - `LLMRequestError` / `LLMConfigError` (request refused, no credit left, OpenAI setting
+      missing): propagate; the job leaves this row without address, starts no other search and
+      alerts the admin.
     - `LLMOutputError` (refusal, invalid output after one correction): no address for this row,
       checkpointed as None.
     - Source page not fetched or refused: no address for this row.
@@ -48,9 +55,11 @@ import re
 from pydantic import BaseModel, Field, field_validator
 
 from ...core.web_page import get_page_fetcher
-from ...email import normalize_address
+from ...email import is_valid_address, normalize_address
 from ...llm import (
     LLMOutputError,
+    LLMRequestError,
+    LLMTransientError,
     ModelTier,
     clear_checkpoints,
     get_job_llm_client,
@@ -58,7 +67,22 @@ from ...llm import (
     write_checkpoint,
 )
 
+__all__ = [
+    "PROMPT_VERSION",
+    "FindEmailInput",
+    "FindEmailOutput",
+    "SearchFailed",
+    "SearchRefused",
+    "addresses_in",
+    "clear",
+    "run",
+]
+
 logger = logging.getLogger(__name__)
+
+# The search's errors, as the caller catches them.
+SearchFailed = LLMTransientError
+SearchRefused = LLMRequestError
 
 PROMPT_VERSION = "find_email/1"
 
@@ -97,9 +121,6 @@ MAX_OUTPUT_TOKENS = 2000
 # A complete address written in a page. Anything around it that is not part of an address
 # (`mailto:`, quotes, tags, a final dot) is left out.
 _ADDRESS = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-
-# Characters the job never accepts in an address.
-_FORBIDDEN_CHARACTERS = frozenset(",;/")
 
 
 def _optional(value: object) -> object:
@@ -141,17 +162,6 @@ class _SearchAnswer(BaseModel):
     source_url: str | None = Field(description="URL of the page showing the address, or null.")
 
 
-def _is_valid_address(address: str) -> bool:
-    """The job's check of a normalized address: one `@`, no whitespace nor `,;/`, something
-    before the `@`, a domain holding a `.` that neither starts nor ends with `.`."""
-    if address.count("@") != 1:
-        return False
-    if any(c.isspace() or c in _FORBIDDEN_CHARACTERS for c in address):
-        return False
-    local, domain = address.split("@")
-    return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
-
-
 def addresses_in(text: str) -> set[str]:
     """Every complete address written in `text`, normalized."""
     return {normalize_address(found) for found in _ADDRESS.findall(text)}
@@ -168,7 +178,7 @@ async def _verify(answer: _SearchAnswer) -> str | None:
     if not answer.email or not answer.source_url:
         return None
     address = normalize_address(answer.email)
-    if not _is_valid_address(address):
+    if not is_valid_address(address):
         return None
     try:
         page = await get_page_fetcher().fetch(answer.source_url)
@@ -184,8 +194,8 @@ async def run(job_id: str, data: FindEmailInput) -> FindEmailOutput:
     """Search the lead's address, verify it on its source page, checkpoint the result.
 
     Raises:
-        LLMTransientError: The search failed for a reason that may pass (retry the job).
-        LLMRequestError: The search request was refused or OpenAI is not configured.
+        SearchFailed: The search failed for a reason that may pass (not checkpointed).
+        SearchRefused: The search request was refused or OpenAI is not configured.
     """
     stored = await read_checkpoint(job_id, data.row, FindEmailOutput)
     if stored is not None:

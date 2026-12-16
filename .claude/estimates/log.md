@@ -82,3 +82,10 @@ Read by the `estimate` skill, which defines the columns. The first attempt at le
 | leads-prospection | 5a found | code review | developer | 2026-12-11T16:21:36+01:00 | 2026-12-14T16:39:30+01:00 | ? | 0 |
 | leads-prospection | 5a found | code corrections | agents | 2026-12-14T16:39:30+01:00 | 2026-12-14T16:40:38+01:00 | ? | 1 |
 | leads-prospection | 5a found | code review | developer | 2026-12-14T16:40:38+01:00 | 2026-12-15T22:02:03+01:00 | ? | 1 |
+| leads-prospection | 5b failures | tests | agents | 2026-12-15T22:03:24+01:00 | 2026-12-15T22:10:13+01:00 | ? | 0 |
+| leads-prospection | 5b failures | tests review | developer | 2026-12-15T22:10:13+01:00 | 2026-12-16T16:19:28+01:00 | ? | 0 |
+| leads-prospection | 5b failures | implementation | agents | 2026-12-16T16:19:28+01:00 | 2026-12-16T16:25:33+01:00 | ? | 0 |
+| leads-prospection | 5b failures | cross-cutting review | agents | 2026-12-16T16:25:33+01:00 | 2026-12-16T16:28:58+01:00 | ? | 0 |
+| leads-prospection | 5b failures | code review | developer | 2026-12-16T16:28:58+01:00 | 2026-12-16T16:47:45+01:00 | ? | 0 |
+| leads-prospection | 5b failures | code corrections | agents | 2026-12-16T16:47:45+01:00 | 2026-12-16T16:50:23+01:00 | ? | 1 |
+| leads-prospection | 5b failures | code review | developer | 2026-12-16T16:50:23+01:00 | 2026-12-16T20:14:10+01:00 | ? | 1 |

@@ -11,8 +11,12 @@
 
     await send_admin_alert(file_id=file_id, reason=AlertReason.TRACK_FILE_CONFLICT, job_id=job_id)
 
-`send_admin_alert` emails `ADMIN_EMAIL` (optional) when a leads file is stopped as failed; it never
-raises (see `alert`).
+`is_valid_address(normalize_address(raw))` is the simple address check shared by the job and the
+email search agent.
+
+`send_admin_alert` emails `ADMIN_EMAIL` (optional) when a leads file is stopped as failed, or when
+the AI search of missing addresses is refused by OpenAI (`AlertReason.AI_CONFIG`, the file goes
+on); it never raises (see `alert`).
 
 Errors: `EmailConfigError` (a `FunctionalJobError`: missing setting, wrong key or sender, never
 retried), `EmailRefusedError` (this email is refused, the next ones can be sent); any other error
@@ -26,7 +30,7 @@ Settings, optional at startup and checked at build / send time: `RESEND_API_KEY`
 from functools import lru_cache
 
 from ..core.config import get_settings
-from .address import idempotency_key, normalize_address
+from .address import idempotency_key, is_valid_address, normalize_address
 from .alert import Alert, AlertReason, alert_idempotency_key, build_alert, send_admin_alert
 from .errors import EmailConfigError, EmailRefusedError
 from .invitation import CAMPAIGN, SUBJECT, Invitation, build_invitation
@@ -48,6 +52,7 @@ __all__ = [
     "build_invitation",
     "get_email_sender",
     "idempotency_key",
+    "is_valid_address",
     "normalize_address",
     "send_admin_alert",
 ]

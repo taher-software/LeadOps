@@ -891,4 +891,113 @@ gate.code 5a, decisions of the developer (2026-12-14T16:39:30+01:00), review sec
   (`email/alert.py`), in 5b with its error tests. 5b also moves the address check duplicated in
   `find_email.py` and `prospect_leads.py` to one shared module.
 - D1 correction applied and shown to the developer.
-- **gate.code 5a: validated** ("5a validé", 2026-12-15T22:02:03+01:00). The comment proposed on `leads[first - 1 : ...]` was not asked for: not added.
+- **gate.code 5a: validated** ("5a validé", 2026-12-15T22:02:03+01:00), committed as 92da441 on request. The comment proposed on `leads[first - 1 : ...]` was not asked for: not added.
+
+## Units, slice 5b
+
+Precisions (B, orchestrator), from the contract of slice 5 and the gate.code 5a decisions:
+- Page fetcher: `HttpxPageFetcher` in `core/web_page.py` replaces the 5a placeholder in
+  `get_page_fetcher()`. `source_url` is untrusted: http(s) only; every resolved IP must be public
+  (no private, loopback, link-local, multicast, reserved or metadata address), checked again on
+  each redirect, 3 redirects at most; 2 MB and 10 s limits; any refusal or error answers None
+  (address not kept, batch goes on). HTML is read as text for the address extraction. No
+  connection pinning to the checked IP (D6 refused). DNS resolution goes through one function the
+  tests can replace; tests never use the network.
+- OpenAI errors in the job (contract table): transient (429, 5xx, timeout) retried by the job,
+  then 503, file `running`, no email sent before the searches end, checkpoints of the searches
+  done kept; invalid output after one corrective call: that row has no email, batch goes on;
+  request or configuration error (400, 401, 403, 404, 422, `OPENAI_API_KEY` or the MEDIUM model
+  missing): file `failed`, `index` unchanged, nothing sent, admin alert with the new reason
+  `AlertReason.AI_CONFIG` (French text naming OpenAI, not Resend). A batch with no row to search
+  never needs the OpenAI settings.
+- Address check: the 2b rule moves to one shared function in the existing `app/email/address.py` (next to `normalize_address`), imported by
+  the job and the agent; behavior unchanged.
+- 429 `insufficient_quota`: a request error (decision of 2026-12-16 below).
+
+| id | owner | produces | files (incl. shared) | depends_on | acceptance | frozen tests |
+|---|---|---|---|---|---|---|
+| test.failures | test | acceptance suite 5b and its fakes | tests/acceptance/test_leads_prospection_find_email_failures.py (new); tests/fakes.py and conftest.py append only, diff shown before freezing | gate.code 5a gates | red for the right reason, twice | - |
+| gate.tests 5b | HUMAN | - | - | test.failures needs | explicit "implémente" | - |
+| async.failures_in_job | async | AI_CONFIG alert reason, shared address check, job stop on AI configuration error | email/alert.py, email/address.py, email/__init__.py, async_jobs/prospect_leads.py | gate.tests 5b gates | its share green | failures |
+| ai.page_fetcher | ai | httpx fetcher with URL safety; agent uses the shared address check | core/web_page.py, async_jobs/agents/find_email.py | async.failures_in_job needs (email/address.py) | all frozen tests green | failures |
+| review.crosscut 5b | review | report section 5b | .claude/reviews/leads-prospection.md | observes the build units | report written | - |
+| gate.code 5b | HUMAN | - | - | review.crosscut 5b observes | explicit validation | - |
+
+Precisions after test.failures (orchestrator, 2026-12-15):
+- AI configuration stop: no row processed, the track file is left as it is (as built in 5a).
+- The null result of an invalid output is checkpointed (as built in 5a): a retry pays nothing.
+- 2 MB means 2 MiB of bytes read (Content-Length absent or wrong does not matter).
+- DNS through `async def resolve(host: str) -> list[str]` of `app.core.web_page`, looked up at
+  fetch time (module global); HTTP through httpx's default `AsyncHTTPTransport`; every redirect
+  hop resolved and checked before it is requested. IP literals are checked as well.
+- The alert of an AI configuration stop names OpenAI and never Resend; it holds the file_id and
+  no lead address.
+- C (not tested): an unresolvable host (None, like any refusal); the 10 s limit (wall clock);
+  missing SMALL / LARGE models or `LLM_TIMEOUT` (not used by this feature).
+
+Rule of the developer (2026-12-16), replaces the "Errors in the job" table of slice 5 and the
+D1 of gate.code 5a where they stop or retry the job: **the AI search never stops the job, the
+batch or the file.** Finding an address is an extra step: any failure of a search (OpenAI error
+of any kind, missing setting, invalid output, page refused) leaves that lead without address and
+the batch goes on. Details pending decisions D1 to D3 of slice 5b (orchestrator, same day).
+
+Decisions of the developer on the rule above (2026-12-16T13:44:08+01:00): D1 option 1, D2 option 1, D3 option 1.
+Contract of the AI errors, replacing the "Errors in the job" table of slice 5, the 5b precisions
+on OpenAI errors and the gate.code 5a D1:
+| failure of a search | that lead | the other searches of the batch | the job |
+|---|---|---|---|
+| transient (429 rate limit, 5xx, timeout, connection), after the SDK retries | no address | go on | goes on, never retried nor 503 for it |
+| invalid output after one correction (5a) | no address (checkpointed) | go on | goes on |
+| request or configuration error (400, 401, 403, 404, 422, 429 `insufficient_quota`, `OPENAI_API_KEY` or MEDIUM model missing) | no address | **not started** (D2: they would fail the same way; those running end) | goes on; **one admin alert** `AlertReason.AI_CONFIG` (names OpenAI, key or credit, never Resend; file_id, no lead address); a failed alert is logged, never stops |
+| page refused or not fetched | no address | go on | goes on |
+- **D1**: the job LLM client retries in the SDK: `max_retries` 2 (honoring `retry-after`). The job
+  no longer retries LLM errors, so the SDK stays the only retry layer for them (ai skill rule
+  kept; the skill's "job: max_retries 0" row does not apply to this feature). A transient failure
+  is not checkpointed: a retry of the job for another reason (Resend outage) searches that lead
+  again.
+- **D3**: a lead whose search failed is processed (tracked with an empty email, counted in the
+  50, index moves on) and never searched again (C).
+- `429 insufficient_quota` is a request error (D2), not transient.
+- Units 5b updated: ai.page_fetcher also writes `llm/__init__.py` (job `max_retries` 2) and
+  `llm/client.py` (`insufficient_quota` mapped to `LLMRequestError`); async.failures_in_job
+  catches the search errors in the job (no stop of the file for them), skips the remaining
+  searches after a request error and sends the AI_CONFIG alert once per delivery attempt.
+
+Precisions after the rewrite of TestOpenAIFailures (orchestrator, 2026-12-16):
+- Searches start in CSV order, 10 at a time; after a request or configuration error, a search
+  waiting for a slot never starts.
+- Test 2 (an outage passing on the 2nd try) is green on the 5a code because the job retried the
+  delivery; once the job no longer retries LLM errors, only the SDK retry (D1) keeps it green.
+- C (not tested): `insufficient_quota` may be retried by the SDK up to 2 times per running search
+  before it reaches the job (refused requests, very likely not billed); a second AI alert when a
+  delivery is retried for another reason (Resend outage); timeout and connection errors (same
+  path as 429 / 5xx).
+- **gate.tests 5b: validated** ("implémente", 2026-12-16T16:19:28+01:00); the proposed comment on `searched(BETA) == 3`
+  was not asked for: not added. Frozen sha256:
+  test_leads_prospection_find_email_failures.py 52cf8fb9ff80beb981254a582d0938612536b01e4be8258e24e57aa3ab43e539,
+  fakes.py c838b631c2f9d7788a095e553bfcab5c317431d2dfec6bb40f6f4597a86c0271,
+  conftest.py 59d426ea8c2542813f1180c3b918a59298734d0b6f0e180f2395279668a46837.
+- Units 5b split for parallelism: ai.llm_retry (llm/__init__.py job max_retries 2; llm/client.py
+  insufficient_quota as LLMRequestError) runs with async.failures_in_job; ai.page_fetcher
+  (core/web_page.py, agents/find_email.py using the shared address check) needs both.
+
+gate.code 5b, decisions of the developer (2026-12-16T16:47:45+01:00), review section "Slice 5b":
+- **D1** option 2 (blocking finding 1): httpx and httpcore keep logging at INFO, the URLs of the
+  fetched pages (and the OpenAI API URL) included. Explicit exception of the developer to the
+  "never a source URL in the logs" line of the slice 5 contract and to the CLAUDE.md logging rule.
+- **D2** option 2 (W4): no time budget on the search phase. C item restated: with the SDK retries
+  (D1 of 5b) the worst case is about 45 min for 50 searches, beyond the 15 min lease and the
+  10 min push deadline; a redelivery can then overlap the running job.
+- **D3** option 1 (W3): the job catches only the AI errors of a search (transient: lead without
+  address; refused or not configured: same, plus waiting searches skipped and one alert). Any
+  other error (Firestore on a checkpoint...) propagates as before: transient, the job is retried.
+  To keep `app.llm` out of the handler, `find_email` exposes the two search error types.
+- Minor corrections, not refused: IDN (check and resolve the host httpx connects to,
+  `raw_host`); `accept-encoding: identity` on page fetches; `llm/errors.py` docstring; the
+  private alias `_is_valid_address` removed and its technical test moved to tests/email/; the
+  refusal catch narrowed to the refused-search type (info 8).
+- Order: ai.fix_5b (find_email exposes the error types; web_page.py IDN and identity;
+  llm/errors.py docstring), then async.fix_5b (prospect_leads.py catch; alias; test move).
+
+gate.code 5b: validated by the developer (2026-12-16T20:14:10+01:00) after the corrections
+(343 passed twice, frozen tests unchanged). Feature complete: slices 1 to 5b delivered.

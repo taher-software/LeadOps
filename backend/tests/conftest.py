@@ -289,3 +289,62 @@ def web_pages(monkeypatch: pytest.MonkeyPatch) -> FakePages:
         if getattr(module, "get_page_fetcher", None) is real_getter:
             monkeypatch.setattr(module, "get_page_fetcher", get_page_fetcher)
     return fake
+
+
+from tests.fakes import FakeWeb, OpenAITrouble  # noqa: E402  (appended with the real page fetcher, slice 5b)
+
+# The real getter of the page fetcher, read before any test replaces it (`web_pages`).
+_REAL_GET_PAGE_FETCHER = (
+    importlib.import_module("app.core.web_page").get_page_fetcher
+    if importlib.util.find_spec("app.core.web_page") is not None
+    else None
+)
+
+
+@pytest.fixture
+def llm_trouble(monkeypatch: pytest.MonkeyPatch, llm_fake: FakeOpenAI) -> OpenAITrouble:
+    """OpenAI answers errors or invalid outputs when told so (tests/fakes.py OpenAITrouble);
+    otherwise it answers as `llm_fake`, which still records every request.
+    """
+    trouble = OpenAITrouble(llm_fake)
+    monkeypatch.setattr(llm_fake, "handle", trouble.handle)
+    return trouble
+
+
+@pytest.fixture
+def real_web(monkeypatch: pytest.MonkeyPatch, web_pages: FakePages) -> FakeWeb:
+    """The real page fetcher of app.core.web_page in place of `web_pages`, on a fake web: its
+    getter `get_page_fetcher` is put back wherever `web_pages` replaced it; host names resolve
+    through `FakeWeb.resolve`, installed as `app.core.web_page.resolve`; every request sent through
+    httpx's default transport (async or sync) is answered by `FakeWeb.serve`. No real network.
+    """
+    web = FakeWeb()
+    module = importlib.import_module("app.core.web_page")
+    for loaded in [m for name, m in list(sys.modules.items()) if name.split(".")[0] == "app"]:
+        getter = getattr(loaded, "get_page_fetcher", None)
+        if callable(getter) and getter is not _REAL_GET_PAGE_FETCHER and getter() is web_pages:
+            monkeypatch.setattr(loaded, "get_page_fetcher", _REAL_GET_PAGE_FETCHER)
+    monkeypatch.setattr(module, "resolve", web.resolve, raising=False)
+
+    async def handle_async_request(transport: Any, request: httpx.Request) -> httpx.Response:
+        return web.serve(request)
+
+    def handle_request(transport: Any, request: httpx.Request) -> httpx.Response:
+        return web.serve(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    return web
+
+
+from tests.fakes import OpenAIRecovering  # noqa: E402  (appended with the AI errors rule, slice 5b)
+
+
+@pytest.fixture
+def llm_recovering(monkeypatch: pytest.MonkeyPatch, llm_fake: FakeOpenAI) -> OpenAIRecovering:
+    """OpenAI answers a company's error a set number of times, then normally
+    (tests/fakes.py OpenAIRecovering); `llm_fake` still records every request.
+    """
+    recovering = OpenAIRecovering(llm_fake)
+    monkeypatch.setattr(llm_fake, "handle", recovering.handle)
+    return recovering

@@ -19,12 +19,14 @@ Invalid output (a refusal, an incomplete or unparsable answer, a value refused b
 
 Errors (never an `openai` exception):
     - 429, 408, 409, 5xx, timeout, connection error -> `LLMTransientError`
+    - 429 with code `insufficient_quota`             -> `LLMRequestError` (no credit left: the
+      same request fails until the account is topped up)
     - 400, 401, 403, 404, 422 and any other 4xx    -> `LLMRequestError`
     - a tier with no model ID set                   -> `LLMConfigError`
 
 Retries of transient errors are made by one layer only: the SDK (`max_retries`, honoring
-`retry-after`) for an endpoint client, the job's handler for a job client (`max_retries=0`).
-Never wrap a call in a retry loop.
+`retry-after`), for job and endpoint clients alike. Never wrap a call in a retry loop. The SDK
+retries any 429 before this mapping sees it, `insufficient_quota` included (refused requests).
 
 Each call is logged with its tier, model, token counts, latency and outcome; never the
 instructions, the input or the output.
@@ -51,6 +53,10 @@ logger = logging.getLogger(__name__)
 # HTTP statuses after which the same request may succeed later.
 TRANSIENT_STATUSES = frozenset({408, 409, 429})
 
+# OpenAI error codes that make a transient status a request error: the same request keeps
+# failing until someone acts (a 429 for an exhausted credit, not a rate limit).
+REQUEST_ERROR_CODES = frozenset({"insufficient_quota"})
+
 # Message of the corrective call, after the original input. `{problem}` names what was wrong.
 CORRECTION = (
     "Your previous answer was not a valid answer to the request above: {problem}. "
@@ -69,6 +75,8 @@ def _transport_error(error: openai.OpenAIError) -> LLMTransientError | LLMReques
         status = error.status_code
         code = f", code {error.code}" if isinstance(error.code, str) else ""
         message = f"OpenAI answered {status} ({type(error).__name__}{code})"
+        if error.code in REQUEST_ERROR_CODES:
+            return LLMRequestError(message)
         if status in TRANSIENT_STATUSES or status >= 500:
             return LLMTransientError(message)
         return LLMRequestError(message)
@@ -132,8 +140,8 @@ class LLMClient:
             api_key: OpenAI API key.
             models: Model ID of each configured tier; a tier left out raises `LLMConfigError`
                 when it is used.
-            max_retries: Retries the SDK makes on a transient error (0 for a job, whose handler
-                retries; 2 for an endpoint).
+            max_retries: Retries the SDK makes on a transient error (2 from the getters of
+                `app.llm`, the only retry layer of LLM calls).
             timeout: Seconds to wait for each request.
             client: An already-constructed SDK client (or a test double). If omitted, one is
                 created on first use.
@@ -215,8 +223,10 @@ class LLMClient:
         Raises:
             ValueError: If an argument is invalid.
             LLMConfigError: If no model ID is set for `tier`.
-            LLMTransientError: Rate limit, 5xx, timeout or connection error.
-            LLMRequestError: The request was refused (400, 401, 403, 404, 422...).
+            LLMTransientError: Rate limit, 5xx, timeout or connection error, after the SDK
+                retries.
+            LLMRequestError: The request was refused (400, 401, 403, 404, 422, 429
+                `insufficient_quota`...).
             LLMOutputError: No valid output, even after one corrective call.
         """
         if not isinstance(instructions, str) or not instructions.strip():

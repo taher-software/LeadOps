@@ -794,3 +794,131 @@ class FakePages:
     async def fetch(self, url: str) -> str | None:
         self.fetched.append(url)
         return self.pages.get(url)
+
+
+import ipaddress  # noqa: E402  (appended with the OpenAI troubles and the fake web, slice 5b)
+from collections.abc import AsyncIterator  # noqa: E402
+
+
+class OpenAITrouble:
+    """Errors and invalid outputs answered in place of FakeOpenAI's answers, once installed as its
+    HTTP handler (`llm_trouble` fixture). Every request is still recorded in `FakeOpenAI.calls`.
+
+    `failing`: company name -> `(status, type, code)`: a request whose input mentions that company
+    is answered this OpenAI error, e.g. `(429, "requests", "rate_limit_exceeded")`.
+    `error`: `(status, type, code)` answered to every request.
+    `invalid`: every answer is a completed response whose text is not the structured output.
+    """
+
+    INVALID_TEXT = "Je n'ai pas pu trouver d'adresse fiable pour cette entreprise."
+
+    def __init__(self, llm: FakeOpenAI) -> None:
+        self._answer = llm.handle
+        self._llm = llm
+        self.failing: dict[str, tuple[int, str, str]] = {}
+        self.error: tuple[int, str, str] | None = None
+        self.invalid = False
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        answer = self._answer(request)
+        body = json.loads(request.content)
+        text = json.dumps(body.get("input"), ensure_ascii=False)
+        error = self.error or next(
+            (found for company, found in self.failing.items() if company in text), None
+        )
+        if error is not None:
+            status, kind, code = error
+            detail = {"message": f"OpenAI error: {code}.", "type": kind, "param": None, "code": code}
+            return httpx.Response(status, json={"error": detail}, headers={"x-request-id": "req_test"})
+        if self.invalid:
+            number = len(self._llm.calls)
+            return httpx.Response(200, json=FakeOpenAI._response(body, self.INVALID_TEXT, number))
+        return answer
+
+
+class FakeWeb:
+    """The web as the httpx page fetcher sees it: names resolved by `resolve` (installed in place
+    of `app.core.web_page.resolve`) and pages served below httpx's default transport.
+
+    `hosts`: host name -> the IP addresses it resolves to; an IP written as the host resolves to
+    itself; any other name does not resolve (OSError).
+    `routes`: url -> the answer served there, made by `page`, `redirect` or `big_page`; any other
+    url is answered 404.
+    `resolved`: every host name resolved, in order. `requested`: every url requested, in order.
+    """
+
+    def __init__(self) -> None:
+        self.hosts: dict[str, list[str]] = {}
+        self.routes: dict[str, Any] = {}
+        self.resolved: list[str] = []
+        self.requested: list[str] = []
+
+    def page(self, url: str, text: str) -> None:
+        """A page served at once, as HTML text."""
+        self.routes[url] = lambda: httpx.Response(
+            200, headers={"content-type": "text/html; charset=utf-8"}, content=text.encode()
+        )
+
+    def redirect(self, url: str, to: str) -> None:
+        """A 302 redirect from `url` to the absolute url `to`."""
+        self.routes[url] = lambda: httpx.Response(302, headers={"location": to})
+
+    def big_page(self, url: str, text: str, size: int) -> None:
+        """A page of `size` bytes starting with `text`, streamed in chunks with no length header
+        (the fetcher can only know its size by counting what it reads).
+        """
+
+        async def chunks() -> AsyncIterator[bytes]:
+            head = text.encode()
+            yield head
+            left = size - len(head)
+            while left > 0:
+                chunk = min(left, 64 * 1024)
+                yield b" " * chunk
+                left -= chunk
+
+        self.routes[url] = lambda: httpx.Response(
+            200, headers={"content-type": "text/html; charset=utf-8"}, content=chunks()
+        )
+
+    async def resolve(self, host: str) -> list[str]:
+        """Stand-in for `app.core.web_page.resolve`: the IP addresses of a host name."""
+        self.resolved.append(host)
+        try:
+            return [str(ipaddress.ip_address(host.strip("[]")))]
+        except ValueError:
+            pass
+        if host not in self.hosts:
+            raise OSError(f"name does not resolve: {host}")
+        return list(self.hosts[host])
+
+    def serve(self, request: httpx.Request) -> httpx.Response:
+        """The answer to one HTTP request, whatever its method."""
+        url = str(request.url)
+        self.requested.append(url)
+        route = self.routes.get(url)
+        if route is None:
+            return httpx.Response(404, headers={"content-type": "text/html"}, content=b"Not found")
+        response = route()
+        response.request = request
+        return response
+
+
+class OpenAIRecovering(OpenAITrouble):
+    """OpenAITrouble whose per-company errors last a number of requests only (`llm_recovering`).
+
+    `times`: company name -> how many requests mentioning it are answered its `failing` error;
+    the requests after those are answered normally.
+    """
+
+    def __init__(self, llm: FakeOpenAI) -> None:
+        super().__init__(llm)
+        self.times: dict[str, int] = {}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        text = json.dumps(json.loads(request.content).get("input"), ensure_ascii=False)
+        for company in [name for name in self.failing if name in text and name in self.times]:
+            if self.times[company] <= 0:
+                del self.failing[company]
+            self.times[company] -= 1
+        return super().handle(request)

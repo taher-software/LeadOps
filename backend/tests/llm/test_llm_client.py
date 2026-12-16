@@ -84,8 +84,8 @@ def answer(content: list[dict[str, Any]], **extra: Any) -> Callable[[dict], http
     return lambda body: httpx.Response(200, json=response_body(body, content, **extra))
 
 
-def status(code: int) -> Callable[[dict], httpx.Response]:
-    error = {"error": {"message": f"echo {SECRET_INPUT}", "type": "x", "code": "some_code"}}
+def status(code: int, error_code: str = "some_code") -> Callable[[dict], httpx.Response]:
+    error = {"error": {"message": f"echo {SECRET_INPUT}", "type": "x", "code": error_code}}
     return lambda body: httpx.Response(code, json=error)
 
 
@@ -179,6 +179,28 @@ async def test_refused_requests_raise_a_request_error(code: int) -> None:
     assert str(code) in str(raised.value) and SECRET_INPUT not in str(raised.value)
 
 
+async def test_a_429_for_an_exhausted_credit_is_a_request_error() -> None:
+    scripted = Scripted(status(429, "insufficient_quota"))
+
+    with pytest.raises(LLMRequestError) as raised:
+        await generate(scripted.client())
+
+    assert len(scripted.bodies) == 1
+    assert "429" in str(raised.value) and "insufficient_quota" in str(raised.value)
+    assert SECRET_INPUT not in str(raised.value)
+
+
+@pytest.mark.usefixtures("no_waiting")
+async def test_with_two_sdk_retries_a_rate_limit_is_tried_three_times() -> None:
+    scripted = Scripted(status(429, "rate_limit_exceeded"), status(429, "rate_limit_exceeded"),
+                        status(429, "rate_limit_exceeded"))
+
+    with pytest.raises(LLMTransientError):
+        await generate(scripted.client(max_retries=2))
+
+    assert len(scripted.bodies) == 3
+
+
 @pytest.mark.parametrize("error", [httpx.ConnectError("down"), httpx.ReadTimeout("slow")])
 async def test_connection_errors_and_timeouts_are_transient(error: Exception) -> None:
     def fail(body: dict[str, Any]) -> httpx.Response:
@@ -202,7 +224,7 @@ async def test_an_unset_tier_raises_a_config_error_before_any_request() -> None:
     assert scripted.bodies == []
 
 
-async def test_the_job_client_never_retries_and_the_endpoint_client_retries_twice(
+async def test_the_job_and_endpoint_clients_both_retry_twice_in_the_sdk(
     llm_fake: FakeOpenAI,
 ) -> None:
     for getter in (get_job_llm_client, get_endpoint_llm_client):
@@ -212,7 +234,7 @@ async def test_the_job_client_never_retries_and_the_endpoint_client_retries_twic
         )
 
     assert llm_fake.clients == [
-        {"max_retries": 0, "timeout": 30.0}, {"max_retries": 2, "timeout": 30.0},
+        {"max_retries": 2, "timeout": 30.0}, {"max_retries": 2, "timeout": 30.0},
     ]
     assert [call["model"] for call in llm_fake.calls] == ["test-model-small"] * 2
     assert get_job_llm_client() is get_job_llm_client()

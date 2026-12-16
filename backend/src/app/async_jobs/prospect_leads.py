@@ -50,6 +50,18 @@ Behavior (under the lease):
        the job pays no search twice; the checkpoints are cleared after the completion marker on
        every successful exit (step 9, daily cap, non-working day, marker already found), never
        on a failed one.
+       A failed search never stops the job, the batch or the file: that lead has no address (not
+       sent, tracked with `email` empty, counted in the 50, never searched again once `index`
+       moves on) and the batch goes on in the same delivery. OpenAI outage (rate limit, 5xx,
+       timeout, connection), once the OpenAI client's own retries are spent
+       (`find_email.SearchFailed`): the other searches go on; it is not checkpointed. Invalid
+       output after one correction: no address, checkpointed by the agent. Search refused by
+       OpenAI or OpenAI not configured (`find_email.SearchRefused`: wrong key, no credit left,
+       model unset): the searches still waiting for a slot are not started (the running ones
+       end), and one admin alert `AI_CONFIG` (naming OpenAI) is sent for that delivery attempt;
+       a failed alert is logged only. A batch with no lead to search never needs the OpenAI
+       settings. Any other error of a search (Firestore on a checkpoint, a bug) is not an AI
+       failure: see the transient failure modes.
     5. Each row, in order: the address is trimmed and lower-cased; an empty or invalid one (not
        exactly one `@`, any whitespace (tab and non-breaking space included), `,`, `;` or `/`,
        nothing before the `@`, no `.` in the domain, or a domain starting or ending with `.`) is
@@ -104,11 +116,8 @@ Failure modes:
       no `email` or `sent` column), not editable by the Drive account (`canEdit` false), or in
       conflict (several files with its name), all found before any email and leaving every
       track file untouched; email sender misconfigured (`EmailConfigError`: a missing setting, a
-      rejected key or sender), which stops the batch (the rows before it are tracked); an email
-      search refused by OpenAI or OpenAI not configured (`LLMRequestError`, `LLMConfigError`),
-      raised before any email once the running searches have ended (those still waiting for a
-      slot are not started), leaving the track file
-      untouched (no row processed); the final write of the track file refused
+      rejected key or sender), which stops the batch (the rows before it are tracked); the final
+      write of the track file refused
       by Drive with a 403 (read-only file, storage full), after the batch was sent: its emails
       are not tracked, and a relaunch sends them again with the same keys (not delivered twice
       within the provider's 24 h window). The file is marked `failed` (`index` unchanged), so
@@ -119,11 +128,11 @@ Failure modes:
       provider outage, rate limit, timeout, a failed write of `failed` included, the enqueue of
       the next batch refused by Cloud Tasks): 3 attempts. An enqueue failure comes after
       `raw_leads` is written: the attempts that follow hit the daily cap and only enqueue.
-    - Transient during the email searches (`LLMTransientError`: rate limit, 5xx, timeout): raised
-      once every running search has ended (those still waiting for a slot are not started),
-      before any email; the searches done are checkpointed
-      and skipped by the retry. A failure to clear the checkpoints after the marker is transient
-      too: the retry finds the marker and clears them.
+    - An AI search failure never fails the job (step 4b). Any other error of a search
+      (Firestore on a checkpoint, a bug) is raised once every running search has ended (those
+      still waiting for a slot are not started), before any email; the searches done are
+      checkpointed and skipped by the retry. A failure to clear the checkpoints after the marker
+      is transient: the retry finds the marker and clears them.
     - Transient during the sends: the rows processed before the failing one are written to the
       track file, then the error is raised again for the retry (those rows are not emailed
       again).
@@ -155,6 +164,7 @@ from ..email import (
     build_invitation,
     get_email_sender,
     idempotency_key,
+    is_valid_address,
     normalize_address,
     send_admin_alert,
 )
@@ -215,9 +225,6 @@ NEXT_BATCH_TIME = time(9, 0)
 LAST_WORKING_WEEKDAY = 4
 # Document id of the lease in `leases`: one prospection job at a time, all files.
 LEASE_ID = "prospection"
-# Separators that never appear in a usable address (often several addresses in one cell).
-# Whitespace of any kind is refused separately, with str.isspace.
-FORBIDDEN_ADDRESS_CHARACTERS = frozenset(",;/")
 # Email searches of one batch running at the same time (web searches of up to 50 rows must fit
 # the push deadline and the lease).
 MAX_CONCURRENT_SEARCHES = 10
@@ -311,13 +318,7 @@ async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
 
     first = raw_leads.index
     batch = leads[first - 1 : first - 1 + min(BATCH_SIZE, DAILY_CAP - rows_today)]
-    try:
-        found = await _search_missing_emails(job, batch, first)
-    except FunctionalJobError as e:
-        refusal = e
-    if refusal is not None:
-        # No row processed yet: the track file is left as it is.
-        return await _stop(job, raw_leads, refusal, AlertReason.SENDER_CONFIG)
+    found = await _search_missing_emails(job, batch, first, file_id)
 
     interval = get_settings().email_send_interval_seconds
     emailed = _already_emailed(track_rows)
@@ -330,7 +331,7 @@ async def _prospect(job: JobMessage, file_id: str) -> ApiResponse:
                 lead = {**lead, "email": found[position]}
             address = normalize_address(lead["email"] or "")
             accepted = False
-            if _is_valid_address(address) and address not in emailed:
+            if is_valid_address(address) and address not in emailed:
                 if called:
                     await asyncio.sleep(interval)  # Stays under the provider's rate limit.
                 called = True
@@ -375,36 +376,47 @@ def _needs_search(lead: Lead) -> bool:
     return not (lead["email"] or "").strip() and bool((lead["denomination"] or "").strip())
 
 
-async def _search_missing_emails(job: JobMessage, batch: list[Lead], first: int) -> dict[int, str]:
+async def _search_missing_emails(
+    job: JobMessage, batch: list[Lead], first: int, file_id: str
+) -> dict[int, str]:
     """Search the address of every lead of the batch that needs one, before any email is sent.
 
-    At most MAX_CONCURRENT_SEARCHES searches run at the same time. Each lead is searched with its
-    1-based row number in the file (`first` + its position), the key of its checkpoint, so a
-    retried job pays no search twice.
+    At most MAX_CONCURRENT_SEARCHES searches run at the same time, started in file order. Each
+    lead is searched with its 1-based row number in the file (`first` + its position), the key of
+    its checkpoint, so a retried job pays no search twice.
+
+    A failed AI search never raises: that lead has no address and the batch goes on.
+    - `find_email.SearchRefused` (refused by OpenAI, or OpenAI not configured): the searches
+      still waiting for a slot are not started (they would fail the same way), the running ones
+      end, and one admin alert `AlertReason.AI_CONFIG` is sent (never raises).
+    - `find_email.SearchFailed` (OpenAI outage after the client's own retries, timeout,
+      connection): the other searches go on.
 
     Args:
-        job: The running job (its id keys the checkpoints).
+        job: The running job (its id keys the checkpoints and the alert).
         batch: The leads of the batch, in file order.
         first: Row number of the first lead of the batch.
+        file_id: The leads file, named in the alert.
 
     Returns:
         The verified address found, by position in the batch; leads with none are left out.
 
     Raises:
-        LLMTransientError: A search failed for a reason that may pass (the job is retried).
-        FunctionalJobError: A search was refused, or OpenAI is not configured (the file stops).
-        Either is raised once every running search has ended (their checkpoints are kept), the
-        searches still waiting for a slot being skipped; with several failures, the one of the
-        first lead in file order.
+        Exception: Any other error of a search (Firestore on a checkpoint, a bug), once every
+            running search has ended (their checkpoints are kept), the searches still waiting
+            being skipped; with several, the one of the first lead in file order. Transient for
+            the job: its backoff retries it.
     """
     positions = [position for position, lead in enumerate(batch) if _needs_search(lead)]
     if not positions:
         return {}
     limit = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
-    failed = False
+    refusal: find_email.SearchRefused | None = None
+    crashed = False
+    failed = 0
 
     async def search(position: int) -> str | None:
-        nonlocal failed
+        nonlocal refusal, crashed, failed
         lead = batch[position]
         data = FindEmailInput(
             row=first + position,
@@ -415,14 +427,25 @@ async def _search_missing_emails(job: JobMessage, batch: list[Lead], first: int)
             contact=lead["responsable"],
         )
         async with limit:
-            if failed:
-                return None  # Never read: the error of the failed search is raised below.
+            if refusal is not None or crashed:
+                return None  # Not started: OpenAI refuses the searches, or the job will fail.
             try:
                 return (await find_email.run(job.job_id, data)).email
+            except find_email.SearchRefused as e:
+                # Set before the slot is released to a waiting search.
+                refusal = refusal or e
+            except find_email.SearchFailed as e:
+                logger.warning(
+                    "Email search failed, the lead gets no address",
+                    extra=_log_fields(job) | {"error_type": type(e).__name__},
+                )
             except BaseException:
-                failed = True  # Set before the slot is released to a waiting search.
+                crashed = True  # Set before the slot is released to a waiting search.
                 raise
+            failed += 1
+            return None
 
+    # Created in file order: the semaphore hands its slots out in that order.
     results = await asyncio.gather(
         *(search(position) for position in positions), return_exceptions=True
     )
@@ -436,8 +459,17 @@ async def _search_missing_emails(job: JobMessage, batch: list[Lead], first: int)
     }
     logger.info(
         "Email searches done",
-        extra=_log_fields(job) | {"searched": len(positions), "kept": len(found)},
+        extra=_log_fields(job)
+        | {"searched": len(positions), "kept": len(found), "failed": failed},
     )
+    if refusal is not None:
+        logger.warning(
+            "Email searches refused by OpenAI, the waiting ones skipped",
+            extra=_log_fields(job) | {"error_type": type(refusal).__name__},
+        )
+        await send_admin_alert(
+            file_id=file_id, reason=AlertReason.AI_CONFIG, job_id=job.job_id, detail=str(refusal)
+        )
     return found
 
 
@@ -562,22 +594,6 @@ def _read_leads(content: bytes) -> list[Lead]:
             f"Missing column(s): {', '.join(missing)}. Provide a comma separated CSV file"
         )
     return leads
-
-
-def _is_valid_address(address: str) -> bool:
-    """Simple check of a normalized (trimmed, lower-cased) address.
-
-    Valid when it has exactly one `@`, no whitespace of any kind, none of `,`, `;`, `/`, at least
-    one character before the `@`, and a domain holding a `.` that neither starts nor ends with
-    `.`. An empty address is invalid. This is not a full RFC 5322 check: it only keeps obviously
-    malformed cells from reaching the email provider.
-    """
-    if address.count("@") != 1:
-        return False
-    if any(c.isspace() or c in FORBIDDEN_ADDRESS_CHARACTERS for c in address):
-        return False
-    local, domain = address.split("@")
-    return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
 
 
 async def _read_track() -> tuple[str | None, list[TrackRow]]:
