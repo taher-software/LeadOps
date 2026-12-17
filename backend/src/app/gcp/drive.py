@@ -6,6 +6,9 @@ Google Drive wrapper usable in synchronous or asynchronous mode, acting as one G
 
     file_id = drive.upload(pdf_bytes, "proposal.pdf", mime_type="application/pdf")
     content = await async_drive.download(file_id)
+    same_name = drive.find_files("proposal.pdf")          # ids, oldest first
+    if drive.can_edit(file_id):
+        drive.update(file_id, new_bytes, mime_type="application/pdf")
 
 Identity: the client authenticates as a Google user (for example a personal
 Gmail account) through an OAuth refresh token, not as a service account.
@@ -21,13 +24,15 @@ script, consent with the Google account, then put the printed token in
 while it is in "Testing", Google expires refresh tokens after 7 days. The
 token stops working if the user revokes access or changes their password.
 
-Retries: transient Drive errors (429, 5xx) are retried a few times inside a
-call. Duplicate protection is the caller's job: calling `upload` twice creates
-two files.
+Retries: transient Drive errors (429, 5xx, 403 rate limits) are retried a few
+times inside a call. Duplicate protection is the caller's job: calling `upload` twice creates
+two files. To keep one file under a fixed name, look it up with `find_files`
+and replace its content with `update`.
 """
 
 import asyncio
 import io
+import json
 import logging
 from collections.abc import Awaitable
 from typing import Any
@@ -54,13 +59,36 @@ _NUM_RETRIES = 3
 # Above this size an upload is resumable (sent in chunks); below it, one multipart request.
 _RESUMABLE_THRESHOLD = 5 * 1024 * 1024
 _CHUNK_SIZE = 10 * 1024 * 1024
+# Files per page of a search (Drive allows up to 1000).
+_PAGE_SIZE = 100
+
+
+# 403 reasons that mean "slow down", not "refused": they stay a transient `HttpError`.
+_RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
+
+
+class DriveFileError(Exception):
+    """
+    Drive refuses a file operation for a reason a retry does not fix: the file
+    is unknown or not visible (404), or the request is refused (403: missing
+    rights, storage quota full, Google Docs or Sheets file). A 403 rate limit
+    is not one: it stays an `HttpError`.
+
+    `status_code` is 403 or 404. The message holds the status code and the file
+    or folder ID only. The Drive error is the `__cause__`.
+    """
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class DriveClient:
     """
-    Thin wrapper around the Drive v3 API for uploading and downloading files.
+    Thin wrapper around the Drive v3 API for uploading, downloading, finding
+    and updating files.
 
-    With `is_async=False` (the default), `upload` and `download` block until
+    With `is_async=False` (the default), the methods block until
     Drive answers: use them from plain `def` code. With `is_async=True`, they
     return awaitables and run the SDK (which is blocking) in a worker thread:
     use them from `async def` code. Both modes apply the same validation and
@@ -71,10 +99,13 @@ class DriveClient:
     and tests can pass a fake service. Each call gets its own HTTP connection,
     because the SDK's transport is not thread-safe.
 
-    Errors are logged and re-raised unchanged: `HttpError` for any Drive error
-    (404 if the file or folder doesn't exist or isn't visible to the user, 403
-    for a missing permission or for a Google Docs file, which has no binary
-    content to download), `RefreshError` if Google rejects the refresh token.
+    Errors are logged, then raised: `DriveFileError` for a download, an
+    update or a capability read answered 404 (the file doesn't exist or isn't
+    visible to the user) or 403 (missing permission, storage quota, or a Google
+    Docs file, which has no binary content to download), and for an upload
+    answered 403; unchanged otherwise: `HttpError` for any other Drive error
+    (403 rate limits included), `RefreshError` if Google rejects the refresh
+    token.
     Invalid arguments raise `ValueError`.
     """
 
@@ -163,7 +194,9 @@ class DriveClient:
 
         Raises:
             ValueError: If an argument is invalid
-            HttpError: If Drive refuses the upload (e.g. 404 unknown folder)
+            DriveFileError: If Drive answers 403 (missing rights on the folder,
+                storage quota full)
+            HttpError: For any other Drive error (e.g. 404 unknown folder)
             RefreshError: If the refresh token is rejected
         """
         if not isinstance(data, bytes):
@@ -195,7 +228,8 @@ class DriveClient:
 
         Raises:
             ValueError: If `file_id` is empty
-            HttpError: If Drive refuses the download (e.g. 404 unknown file)
+            DriveFileError: If Drive answers 404 (unknown file) or 403 (refused)
+            HttpError: For any other Drive error
             RefreshError: If the refresh token is rejected
         """
         if not file_id or not isinstance(file_id, str):
@@ -203,6 +237,95 @@ class DriveClient:
         if self._is_async:
             return asyncio.to_thread(self._download, file_id)
         return self._download(file_id)
+
+    def find_files(self, name: str, folder_id: str | None = None) -> Result[list[str]]:
+        """
+        List the files with exactly this name in one folder, not in the trash.
+
+        Drive allows several files with the same name: all of them are
+        returned, so that the caller can detect a duplicate. Sub-folders are
+        not searched.
+
+        Args:
+            name: Exact file name (quotes and backslashes are escaped here)
+            folder_id: Folder to search; defaults to `default_folder_id`, then
+                to the root of My Drive (the same folder `upload` writes to)
+
+        Returns:
+            list[str]: The file IDs, oldest first (by creation time); empty
+            when there is none (an awaitable of it in async mode).
+
+        Raises:
+            ValueError: If an argument is invalid
+            HttpError: If Drive refuses the search (e.g. 404 unknown folder)
+            RefreshError: If the refresh token is rejected
+        """
+        if not name or not isinstance(name, str):
+            raise ValueError("name must be a non-empty string")
+        if folder_id is not None and not folder_id:
+            raise ValueError("folder_id must be a non-empty string")
+
+        parent = folder_id or self._default_folder_id or "root"
+        if self._is_async:
+            return asyncio.to_thread(self._find_files, name, parent)
+        return self._find_files(name, parent)
+
+    def can_edit(self, file_id: str) -> Result[bool]:
+        """
+        Tell whether the user may change the content of a file.
+
+        Reads the file's `capabilities/canEdit`: false when the file is shared
+        to the user as a viewer or commenter. A full storage quota does not
+        make it false: `update` then answers 403 anyway.
+
+        Args:
+            file_id: Drive file ID
+
+        Returns:
+            bool: True when the user can edit the file (an awaitable of it in
+            async mode).
+
+        Raises:
+            ValueError: If `file_id` is empty
+            DriveFileError: If Drive answers 404 (unknown file) or 403 (refused)
+            HttpError: For any other Drive error
+            RefreshError: If the refresh token is rejected
+        """
+        if not file_id or not isinstance(file_id, str):
+            raise ValueError("file_id must be a non-empty string")
+        if self._is_async:
+            return asyncio.to_thread(self._can_edit, file_id)
+        return self._can_edit(file_id)
+
+    def update(
+        self, file_id: str, data: bytes, mime_type: str = "application/octet-stream"
+    ) -> Result[str]:
+        """
+        Replace the content of an existing file; its ID, name and folder stay the same.
+
+        Args:
+            file_id: Drive file ID
+            data: New content (the whole file)
+            mime_type: Content type, e.g. `text/csv`
+
+        Returns:
+            str: The file ID (an awaitable of it in async mode).
+
+        Raises:
+            ValueError: If an argument is invalid
+            DriveFileError: If Drive answers 404 (unknown file) or 403 (refused)
+            HttpError: For any other Drive error
+            RefreshError: If the refresh token is rejected
+        """
+        if not file_id or not isinstance(file_id, str):
+            raise ValueError("file_id must be a non-empty string")
+        if not isinstance(data, bytes):
+            raise ValueError("data must be bytes")
+        if not mime_type or not isinstance(mime_type, str):
+            raise ValueError("mime_type must be a non-empty string")
+        if self._is_async:
+            return asyncio.to_thread(self._update, file_id, data, mime_type)
+        return self._update(file_id, data, mime_type)
 
     def _http(self) -> google_auth_httplib2.AuthorizedHttp:
         """A fresh authorized connection: the SDK's httplib2 transport must not be shared across threads."""
@@ -226,6 +349,7 @@ class DriveClient:
             created = request.execute(http=self._http(), num_retries=_NUM_RETRIES)
         except Exception as e:
             self._log_failure(e, "uploading to folder", parent or "root")
+            _raise_if_refused(e, "uploading to folder", parent or "root", statuses=(403,))
             raise
         # File names may hold personal data: only IDs and sizes are logged.
         logger.info("Uploaded Drive file %s (%d bytes, folder %s)", created["id"], len(data), parent or "root")
@@ -242,10 +366,73 @@ class DriveClient:
                 _, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
         except Exception as e:
             self._log_failure(e, "downloading file", file_id)
+            _raise_if_refused(e, "downloading file", file_id)
             raise
         content = buffer.getvalue()
         logger.info("Downloaded Drive file %s (%d bytes)", file_id, len(content))
         return content
+
+    def _find_files(self, name: str, parent: str) -> list[str]:
+        query = f"name = '{_quote(name)}' and '{_quote(parent)}' in parents and trashed = false"
+        found: list[str] = []
+        page_token: str | None = None
+        try:
+            while True:
+                request = self.service.files().list(
+                    q=query,
+                    orderBy="createdTime",
+                    pageSize=_PAGE_SIZE,
+                    pageToken=page_token,
+                    fields="nextPageToken, files(id)",
+                    spaces="drive",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                page = request.execute(http=self._http(), num_retries=_NUM_RETRIES)
+                found.extend(str(item["id"]) for item in page.get("files", []))
+                page_token = page.get("nextPageToken")
+                if not page_token:
+                    break
+        except Exception as e:
+            self._log_failure(e, "searching folder", parent)
+            raise
+        # The searched name may hold personal data: only the folder and the count are logged.
+        logger.info("Searched Drive folder %s by name: %d file(s) found", parent, len(found))
+        return found
+
+    def _can_edit(self, file_id: str) -> bool:
+        request = self.service.files().get(
+            fileId=file_id, fields="capabilities/canEdit", supportsAllDrives=True
+        )
+        try:
+            metadata = request.execute(http=self._http(), num_retries=_NUM_RETRIES)
+        except Exception as e:
+            self._log_failure(e, "reading the capabilities of file", file_id)
+            _raise_if_refused(e, "reading the capabilities of file", file_id)
+            raise
+        can_edit = bool(metadata.get("capabilities", {}).get("canEdit", False))
+        logger.info("Read Drive file %s capabilities (canEdit=%s)", file_id, can_edit)
+        return can_edit
+
+    def _update(self, file_id: str, data: bytes, mime_type: str) -> str:
+        resumable = len(data) > _RESUMABLE_THRESHOLD
+        media = MediaIoBaseUpload(
+            io.BytesIO(data),
+            mimetype=mime_type,
+            resumable=resumable,
+            chunksize=_CHUNK_SIZE if resumable else -1,
+        )
+        request = self.service.files().update(
+            fileId=file_id, media_body=media, fields="id", supportsAllDrives=True
+        )
+        try:
+            updated = request.execute(http=self._http(), num_retries=_NUM_RETRIES)
+        except Exception as e:
+            self._log_failure(e, "updating file", file_id)
+            _raise_if_refused(e, "updating file", file_id)
+            raise
+        logger.info("Updated Drive file %s (%d bytes)", updated["id"], len(data))
+        return str(updated["id"])
 
     def _log_failure(self, error: Exception, action: str, target: str) -> None:
         if isinstance(error, RefreshError):
@@ -263,3 +450,32 @@ class DriveClient:
             )
         else:
             logger.error("Unexpected error while %s %s: %s", action, target, error, exc_info=True)
+
+
+def _raise_if_refused(
+    error: Exception, action: str, target: str, statuses: tuple[int, ...] = (403, 404)
+) -> None:
+    """Raise `DriveFileError` from `error` when it is a refusal (status in `statuses`, no rate limit)."""
+    if not isinstance(error, HttpError) or error.status_code not in statuses:
+        return
+    if error.status_code == 403 and _reasons(error) & _RATE_LIMIT_REASONS:
+        return
+    raise DriveFileError(
+        f"Drive error {error.status_code} while {action} {target}", error.status_code
+    ) from error
+
+
+def _reasons(error: HttpError) -> set[str]:
+    """The `reason` values of a Drive error body (`error.errors[].reason`)."""
+    try:
+        errors = json.loads(error.content.decode("utf-8"))["error"]["errors"]
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        return set()
+    if not isinstance(errors, list):
+        return set()
+    return {str(item["reason"]) for item in errors if isinstance(item, dict) and "reason" in item}
+
+
+def _quote(value: str) -> str:
+    """Escape a value for a single-quoted string of a Drive search query."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")

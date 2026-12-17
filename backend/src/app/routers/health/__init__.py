@@ -1,6 +1,6 @@
 from fastapi import APIRouter, status
 
-from src.app.globals.response import ApiResponse
+from ...globals.response import ApiResponse
 from .modelsOut import Health
 
 router = APIRouter(tags=["health"])

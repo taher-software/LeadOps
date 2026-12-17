@@ -27,6 +27,20 @@ replace through `app.dependency_overrides`. Call `<getter>.cache_clear()` to
 drop the cached instance (e.g. between tests that each run their own event
 loop, since an async client stays tied to the loop it first ran on).
 
+`AlreadyExists` is the error of a create whose document id is taken; import it from here.
+
+A lease (one holder at a time, until `expires_at`) is taken and released in one Firestore
+transaction each; taking it is refused while it is held and not expired, even by the same holder
+id unless `reentrant=True`; releasing deletes it only if `holder` still holds it:
+
+    db = get_async_firestore_client()
+    lease = {"holder": job_id, "expires_at": expires_at, ...}         # the lease document
+    if await db.acquire_lease("leases", "prospection", lease, now=now):
+        try:
+            ...
+        finally:
+            await db.release_lease("leases", "prospection", holder=job_id)
+
 The Pub/Sub getters read the project and topic from settings
 (`GOOGLE_CLOUD_PROJECT`, `PUBSUB_JOBS_TOPIC`). At shutdown, call `.close()`
 on any Pub/Sub client that was created, to flush queued messages.
@@ -42,24 +56,34 @@ runs as.
 
     file_id = get_drive_client().upload(pdf_bytes, "proposal.pdf", mime_type="application/pdf")
     content = await get_async_drive_client().download(file_id)
+    ids = await get_async_drive_client().find_files("track.csv")   # same name, oldest first
+    if await get_async_drive_client().can_edit(ids[0]):
+        await get_async_drive_client().update(ids[0], csv_bytes, mime_type="text/csv")
 
 The Drive getters act as one Google user (not a service account) through the
 optional `DRIVE_CLIENT_ID`, `DRIVE_CLIENT_SECRET` and `DRIVE_REFRESH_TOKEN`
-settings, and raise a `RuntimeError` naming any that is missing. Uploads go to
-`DRIVE_FOLDER_ID` when set, otherwise to the root of the user's My Drive.
+settings, and raise a `RuntimeError` naming any that is missing. Uploads and
+searches by name use `DRIVE_FOLDER_ID` when set, otherwise the root of the
+user's My Drive. `DriveFileError` (with its `status_code`) is the error of a
+download, an update or `can_edit` answered 404 or 403, and of an upload
+answered 403; a 403 rate limit is not one.
 """
 
 from functools import lru_cache
 
+from google.api_core.exceptions import AlreadyExists
+
 from ..core.config import get_settings
 from .cloud_tasks import CloudTasksClient
-from .drive import DriveClient
+from .drive import DriveClient, DriveFileError
 from .firestore import FirestoreClient
 from .pub_sub import PubSubClient
 
 __all__ = [
+    "AlreadyExists",
     "CloudTasksClient",
     "DriveClient",
+    "DriveFileError",
     "FirestoreClient",
     "PubSubClient",
     "get_async_cloud_tasks_client",

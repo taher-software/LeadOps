@@ -5,7 +5,7 @@ description: "LeadOps review rubric (severity, scoring, FastAPI / Firestore / as
 
 # Review rubric
 
-One **cross-cutting** pass per feature, after every build unit is done and the frozen suite is
+One **cross-cutting** pass per slice, after its build units are done and its frozen tests are
 green. Inputs: the BOM (`.claude/specs/<feature>.md`), the feature branch diff against `main`,
 the frozen tests. Output: `.claude/reviews/<feature>.md`.
 

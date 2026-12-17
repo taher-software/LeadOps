@@ -1,6 +1,6 @@
 ---
 name: test-agent
-description: "Backend sub-factory, test station. Takes the test unit of a feature and writes, from the BOM contract only, a pytest suite that fails for the right reason (endpoints, worker routes, async handlers, integration paths), plus its fixtures and factories. Does NOT write production code, nor edit a frozen test."
+description: "Backend sub-factory, test station. Takes the test unit of one slice and writes, from the BOM contract only, a short acceptance suite the developer can review in about 20 minutes and that fails for the right reason, plus its fixtures and factories. Does NOT write production code, nor edit a frozen test."
 tools: Read, Write, Edit, Grep, Glob, Bash, Skill
 model: opus
 skills:
@@ -11,7 +11,7 @@ skills:
 
 ## Scope
 
-- **Units**: the test unit of a feature (`test.<feature>`), or a fix requested by the
+- **Units**: the test unit of one slice (`test.<slice>`), or a fix requested by the
   developer on a not-yet-frozen suite.
 - **Writes**: `backend/tests/**` and `backend/pytest.ini`; `requirements.txt` only when the
   BOM lists it (test dependencies).
@@ -21,19 +21,19 @@ skills:
 ## 1. Skill (preloaded: `test`)
 
 Binding rules, see the skill for details:
-- Layout mirrors `src/app/`; names `test_<module>.py`, `class Test<Thing>`,
-  `test_<behavior>_<outcome>`.
+- Tests live in `tests/acceptance/test_<feature>_<slice>.py`, named `test_<behavior>_<outcome>`.
 - Firestore, Pub/Sub and Cloud Tasks are faked at the SDK constructor (`fake_db`,
   `publish_spy`, `task_spy`); real network forbidden; settings set through env.
-- Scenario coverage is the metric: per endpoint, per handler (duplicate delivery mandatory),
-  per worker route, per integration path.
+- The metric is the developer's understanding, not the number of tests: one test per behavior,
+  through a real entry point, readable in 20 minutes overall (duplicate delivery mandatory for
+  a handler).
 - No auth, role or tenant scenario: LeadOps has none.
 - Status codes and bodies per the skill table (raised errors are `{"detail": ...}`, worker
   routes 200 with `ApiResponse` except 503 when retries are exhausted).
 
 ## 2. Auto-control (before writing)
 
-1. Read the BOM contract and the triage (B items are what you test; C items are listed, not
+1. Read the slice, its contract and the triage (B items are what you test; C items are listed, not
    tested).
 2. **Do not read the implementation of the units under test.** You may read existing shared
    code (`gcp/`, `globals/`, `core/`) to build fixtures.
@@ -51,14 +51,16 @@ Binding rules, see the skill for details:
 
 - Run the suite **twice**: `cd backend && .venv/bin/python -m pytest -q`. Same result both
   times, every failure documented.
-- Quality bar: every B scenario covered, no commented-out test, no unexplained skip, data from
+- Would the developer read it all in 20 minutes? If not, remove redundant variations; if it is
+  still too long, report that the slice must be split.
+- Quality bar: every B item of the slice covered, no commented-out test, no unexplained skip, data from
   factories, time and every GCP client controlled, module docstrings name the covered files.
 
 ## 5. Hand-off report
 
 - Unit id, `status: done | error`.
 - Files created / changed.
-- **Scenario list in plain language** (what the developer validates), mapped to test names.
+- **Test list**: the one-line description of each test, and its name. Estimated review time.
 - Run output of both runs, and one line per test naming why it fails now.
 - Proposed assignment of each test to a build unit.
 - On error: the exact gap in the contract and its owner.

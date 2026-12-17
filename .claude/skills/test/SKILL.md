@@ -8,12 +8,18 @@ description: "LeadOps testing conventions (pytest layout, fixtures to build, Fir
 **Stack**: FastAPI · Pydantic v2 · Firestore · Pub/Sub · Cloud Tasks. No ORM, no SQL, no
 auth, no roles, no tenants.
 
-## State of the suite
+## Goal
 
-`backend/tests/` is **empty**. The first test unit builds the infrastructure below and
-declares it in the BOM. Its dependencies are approved (pytest, pytest-mock, pytest-asyncio,
-httpx, factory-boy, Faker, plus fastapi / uvicorn for the app); add them to
-`requirements.txt` (shared file) when the BOM says so.
+The suite shows, before any code, that the need was understood. The developer reads all of it in
+about 20 minutes per slice. It does not try to prove that nothing can ever break.
+
+- One test = one behavior the developer cares about, with a one-line description in business
+  terms as its docstring.
+- Enter through the endpoint or the worker route; fake only the external services.
+- One representative value per behavior. No variations of the same case, no microsecond
+  boundaries, no failure injected at every step, no test of a fake.
+- Cases of the triage's C list are not tested.
+- Arrange details live in fixtures and factories, so a test shows only what it is about.
 
 ## Run
 
@@ -26,10 +32,12 @@ Pytest config (created by the first test unit, in `backend/pytest.ini`): `python
 `testpaths = tests`, `asyncio_mode = auto`. Imports are absolute from `app`
 (`from app.globals.response import ApiResponse`).
 
-## Layout (mirrors `src/app/`)
+## Layout
 
 | Tests for | Location |
 |---|---|
+| **A slice (frozen, reviewed by the developer)** | `tests/acceptance/test_<feature>_<slice>.py` |
+| Technical tests (optional, written by the build agent) | the mirror of `src/app/`, below |
 | Endpoints | `tests/routers/test_<resource>.py` |
 | Worker routes | `tests/routers/test_handler.py` |
 | Async handlers | `tests/async_jobs/test_<job>.py` |
@@ -96,7 +104,10 @@ Names end in the observable outcome: `_returns_201`, `_is_idempotent`, `_does_no
 | `/pubsub_job`, `/cloud_task`: success, functional failure, invalid envelope | `200` | `ApiResponse`, `status: failed` + `error` on failure |
 | `/pubsub_job`, `/cloud_task`: retries exhausted | `503` | `ApiResponse`, `status: failed`, `error.type: RetryExhausted` |
 
-## Required scenarios
+## Reminder of useful scenarios
+
+A memory aid, **not a checklist**: pick those the slice's contract makes meaningful. Only the
+duplicate delivery of a handler is mandatory.
 
 **Per endpoint**
 ```text
@@ -162,11 +173,11 @@ under test with a subclass whose `now()` returns a fixed UTC value. Every assert
 
 1. Derive scenarios from the BOM contract only. **Never read the implementation of the unit
    under test.** If the contract is silent or ambiguous on a scenario, raise an anomaly.
-2. Write the full suite with its fixtures and factories, runnable as is.
+2. Write the slice's suite with its fixtures and factories, runnable as is.
 3. Every test fails on **its own assertion or on the missing endpoint / handler / module**,
    never on a broken fixture, import typo or missing dependency.
-4. Hand back the scenario list in plain language, the run output, one line per test naming
-   why it fails.
+4. Hand back the one-line descriptions, the estimated review time, the run output, one line
+   per test naming why it fails.
 5. Once validated, the files are **frozen**: nobody edits them to make code pass. A wrong
    frozen test is an anomaly for the developer.
 
@@ -178,6 +189,7 @@ owning unit. Never modify production code.
 
 ## Anti-patterns
 
+- Many variations of one behavior: the suite becomes unreadable and the gate useless.
 - Tests that still pass when the production code is broken.
 - `MagicMock` in place of `fake_db`.
 - Making an endpoint run its handler in-process instead of asserting the publish.

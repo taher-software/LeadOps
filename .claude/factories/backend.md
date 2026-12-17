@@ -8,11 +8,11 @@ typecheck: none).
 
 | Station | Agent | Takes |
 |---|---|---|
-| Tests | `test-agent` | One test unit per feature: the frozen suite derived from the BOM |
+| Tests | `test-agent` | One test unit per slice: a short frozen acceptance suite derived from the BOM |
 | API | `api-agent` | One endpoint, or one cohesive endpoint group of a resource |
 | Async | `async-agent` | One job: type, payload, handler, registration, publish call; or one worker-route / transport change |
 | AI | `ai-agent` | One product agent or LLM call (prompt, models, tier, cache, checkpoints), or one change to the `llm/` OpenAI client |
-| Review | `review-agent` | One cross-cutting pass per feature, after every build unit |
+| Review | `review-agent` | One cross-cutting pass per slice, before the developer's code review |
 
 ## Typical split
 
@@ -31,6 +31,6 @@ typecheck: none).
 
 - Exists: `gcp/firestore.py`, `gcp/pub_sub.py`, cached getters in `gcp/__init__.py`,
   `core/config.py`, `globals/response.py` (`ApiResponse`), `globals/error.py` (`Error`),
-  `globals/enum/` (`JobType` empty, `Status`), `routers/handler/modelsIn.py` (`JobMessage`).
+  `globals/enum/` (`JobType` empty, `Status`), `globals/job_message.py` (`JobMessage`).
 - Missing: FastAPI app, any router, any handler, worker routes, Cloud Tasks wrapper, `llm/` client,
   collections module, tests and their dependencies (pytest is not installed yet).

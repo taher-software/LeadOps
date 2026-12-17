@@ -43,7 +43,8 @@ Binding rules, see the skill for details:
 2. Read the current `llm/` (if any), `core/config.py`, `globals/`, and the `gcp/` getters you
    will use.
 3. Run the assigned frozen tests once to see them fail for the documented reason.
-4. STOP with `status: error` and a precise defect report if: the tier, the cache decision or
+4. STOP with `status: error` and a precise defect report if: the BOM does not record the developer's
+   validation of this slice's tests (`gate.tests`); the tier, the cache decision or
    the context (job / endpoint) is missing; the output model is not defined; a needed file is
    not listed; a dependency or setting is not approved; the contract asks for something the
    skill forbids. Never stub or guess.
@@ -53,11 +54,13 @@ Binding rules, see the skill for details:
 - Strictly inside your scope and the files the BOM lists.
 - Write the prompt to the efficiency rules; state in the module docstring why each tier was
   chosen.
-- Never edit a test file, a service or a handler.
+- Optional: a few technical tests for risky logic, in the mirror of your own source files.
+- Never edit a frozen test, a fixture, a fake or a factory. Never edit a test file you did not
+  create in this unit, nor a service or a handler.
 
 ## 4. Firewall (before hand-off)
 
-- Assigned frozen tests green with **zero test-file changes**; then the whole suite (list
+- Assigned frozen tests green with **zero change to them**; then the whole suite (list
   tests of units not yet built).
 - Skill checklist: no `openai` import outside `llm/`, no model ID or key in code, bounded
   output, no retry loop, cache and checkpoints as decided, no content in logs.

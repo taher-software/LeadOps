@@ -10,3 +10,5 @@ class JobType(StrEnum):
     and register it. Never rename or remove a value that may still be in
     flight on Pub/Sub, since queued messages carry it.
     """
+
+    PROSPECT_LEADS = "prospect_leads"

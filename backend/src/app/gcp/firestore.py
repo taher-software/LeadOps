@@ -27,6 +27,7 @@ import functools
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Generator, Iterator
+from datetime import datetime
 from typing import Any
 
 from google.api_core import exceptions
@@ -252,6 +253,39 @@ def _apply_operator_filters(query: Any, params: dict | None) -> Any:
         else:
             query = query.where(filter=FieldFilter(field, "==", value))
     return query
+
+
+def _parse_moment(value: object) -> datetime | None:
+    """Return `value` as an aware datetime (a datetime, or an ISO 8601 string
+    with an offset such as `Z`), or None if it is neither."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value
+    return None
+
+
+def _lease_expired(lease: dict, now: datetime) -> bool:
+    """True if the lease document's `expires_at` is at or before `now`, or
+    cannot be read as an aware date (a damaged lease never blocks forever)."""
+    expires_at = _parse_moment(lease.get("expires_at"))
+    if expires_at is None:
+        logger.warning("Lease document has no readable 'expires_at': treated as expired")
+        return True
+    return expires_at <= now
+
+
+def _log_if_contention(error: ValueError) -> None:
+    """Log a transaction whose attempts were all aborted by concurrent writes
+    (the SDK's `ValueError` caused by `exceptions.Aborted`) as a transient
+    error; any other `ValueError` (bad input) is left unlogged."""
+    if isinstance(error.__cause__, exceptions.Aborted):
+        logger.warning(
+            "Firestore transaction aborted by contention on every attempt (transient)"
+        )
 
 
 def _with_id(snapshot: Any) -> dict:
@@ -1021,3 +1055,174 @@ class FirestoreClient:
 
         logger.info(f"Successfully deleted document '{document_id}' from subcollection {path}")
         return True
+
+    # ------------------------------------------------------------------
+    # Leases
+    #
+    # A lease document `{holder, expires_at, ...}` grants one holder the
+    # exclusive right to run something until `expires_at`. Taking and
+    # releasing it each run in one Firestore transaction (read, then write
+    # only if the document is unchanged), so two holders never both win.
+    # ------------------------------------------------------------------
+
+    def _in_transaction[T](self, steps_of: Callable[[Any], _Steps[T]]) -> Any:
+        """
+        Run the steps built by `steps_of(transaction)` in a Firestore
+        transaction, through the SDK's `transactional` (sync) or
+        `async_transactional` (async) decorator: the steps run again when the
+        commit is aborted because a document read changed meanwhile.
+
+        When every attempt was aborted (contention), the SDK raises a
+        `ValueError` caused by `exceptions.Aborted`. It is logged here as a
+        transient error (`_operation` does not log a `ValueError`, read as bad
+        input) and re-raised unchanged, so the caller can retry later.
+
+        Returns the result in sync mode, an awaitable of it in async mode, so
+        an operation generator can `yield` it like any other Firestore call.
+        """
+        transaction = self.client.transaction()
+
+        if self.is_async:
+
+            @firestore.async_transactional
+            async def run_async(tx: Any) -> T:
+                return await _run_async(steps_of(tx))
+
+            async def run_async_logged() -> T:
+                try:
+                    return await run_async(transaction)
+                except ValueError as e:
+                    _log_if_contention(e)
+                    raise
+
+            return run_async_logged()
+
+        @firestore.transactional
+        def run_sync(tx: Any) -> T:
+            return _run_sync(steps_of(tx))
+
+        try:
+            return run_sync(transaction)
+        except ValueError as e:
+            _log_if_contention(e)
+            raise
+
+    @staticmethod
+    def _acquire_lease_steps(
+        transaction: Any, doc_ref: Any, data: dict, now: datetime, reentrant: bool
+    ) -> _Steps[bool]:
+        snapshot = yield doc_ref.get(transaction=transaction)
+        current = snapshot.to_dict() if snapshot.exists else None
+        if current is not None and not _lease_expired(current, now):
+            if not (reentrant and current.get("holder") == data["holder"]):
+                return False
+        transaction.set(doc_ref, data)
+        return True
+
+    @staticmethod
+    def _release_lease_steps(transaction: Any, doc_ref: Any, holder: str) -> _Steps[bool]:
+        snapshot = yield doc_ref.get(transaction=transaction)
+        if not snapshot.exists or (snapshot.to_dict() or {}).get("holder") != holder:
+            return False
+        transaction.delete(doc_ref)
+        return True
+
+    @_operation("acquiring lease '{document_id}' in collection '{collection_name}'")
+    def acquire_lease(
+        self,
+        collection_name: str,
+        document_id: str,
+        data: dict,
+        now: datetime,
+        reentrant: bool = False,
+    ) -> Result[bool]:
+        """
+        Take the lease `collection_name/document_id` for `data["holder"]`,
+        atomically (one transaction).
+
+        The lease is taken, and its document replaced by `data`, when the
+        document is absent or when its `expires_at` is at or before `now`
+        (taken over). While it has not expired it is refused, nothing written,
+        to any holder, including `data["holder"]` itself: two runs sharing a
+        holder id (e.g. two deliveries of one message) stay exclusive. With
+        `reentrant=True`, the holder already named in the document takes it
+        again (e.g. to extend it) instead of being refused. A stored
+        `expires_at` that cannot be read as an aware date counts as expired,
+        so a damaged document never blocks the lease forever.
+
+        Args:
+            collection_name: Name of the collection
+            document_id: Firestore document ID of the lease
+            data: The lease document to store, with a non-empty `holder`
+                string and an `expires_at` (aware datetime, or ISO 8601 string
+                with an offset). Other fields are stored as given.
+            now: The current moment (aware datetime), compared with the stored
+                `expires_at`
+            reentrant: True to let the current holder take it again before it
+                expires (default False: refused)
+
+        Returns:
+            bool: True if the lease is now held by `data["holder"]`, False if
+                it is held and not expired (see `reentrant`).
+
+        Raises:
+            ValueError: If an argument is invalid, or if the transaction kept
+                being aborted by concurrent writes (the SDK's attempts exhausted)
+        """
+        _require_str("collection_name", collection_name)
+        _require_str("document_id", document_id)
+        _require_data(data)
+        _require_str("data['holder']", data.get("holder"))
+        if _parse_moment(data.get("expires_at")) is None:
+            raise ValueError("data['expires_at'] must be an aware datetime or ISO 8601 string")
+        if not isinstance(now, datetime) or now.tzinfo is None:
+            raise ValueError("now must be an aware datetime")
+
+        logger.info(f"Acquiring lease '{document_id}' in collection '{collection_name}'")
+
+        doc_ref = self.client.collection(collection_name).document(document_id)
+        acquired = yield self._in_transaction(
+            lambda tx: self._acquire_lease_steps(tx, doc_ref, data, now, reentrant)
+        )
+
+        outcome = "acquired" if acquired else "busy (held, not expired)"
+        logger.info(f"Lease '{document_id}' in collection '{collection_name}' {outcome}")
+        return acquired
+
+    @_operation("releasing lease '{document_id}' in collection '{collection_name}'")
+    def release_lease(
+        self, collection_name: str, document_id: str, holder: str
+    ) -> Result[bool]:
+        """
+        Release the lease `collection_name/document_id` held by `holder`,
+        atomically (one transaction): its document is deleted only if its
+        holder is still `holder`. A lease taken over by another holder (after
+        it expired) or already gone is left as it is.
+
+        Args:
+            collection_name: Name of the collection
+            document_id: Firestore document ID of the lease
+            holder: The holder that took the lease
+
+        Returns:
+            bool: True if the lease was deleted, False if it was absent or held
+                by another holder (nothing written).
+
+        Raises:
+            ValueError: If an argument is invalid, or if the transaction kept
+                being aborted by concurrent writes (the SDK's attempts exhausted)
+        """
+        _require_str("collection_name", collection_name)
+        _require_str("document_id", document_id)
+        _require_str("holder", holder)
+
+        logger.info(f"Releasing lease '{document_id}' in collection '{collection_name}'")
+
+        doc_ref = self.client.collection(collection_name).document(document_id)
+        released = yield self._in_transaction(
+            lambda tx: self._release_lease_steps(tx, doc_ref, holder)
+        )
+
+        outcome = "released" if released else "not held by this holder, left as it is"
+        logger.info(f"Lease '{document_id}' in collection '{collection_name}' {outcome}")
+        return released
